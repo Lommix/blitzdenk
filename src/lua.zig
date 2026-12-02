@@ -174,6 +174,7 @@ const JsonDecodeRet = LuaType{ .raw = "any, boolean" };
 const Base64Ret = LuaType{ .raw = "string|nil, boolean" };
 
 const StringListDef = LuaType{ .raw = "string[]" };
+const AgentTypeListDef = LuaType{ .raw = "integer[]" };
 /// Tool names or toolsets, nested lists are flattened.
 const ToolNamesDef = LuaType{ .raw = "(string|string[])[]" };
 const CapabilityRuleListDef = LuaType{ .raw_refs = .{ .text = "BlitzCapabilityRule[]", .refs = &.{CapabilityRuleDef} } };
@@ -1227,6 +1228,23 @@ pub const Blitz = LuaType{
                             try a.context_factory.setAgentTools(agent_type, tool_names.items);
                         }
                     }).lua_fn, "set_agent_tools"),
+                } },
+            },
+            .{
+                .name = "set_agent_subagents",
+                .desc =
+                \\Set the agent types an agent type can spawn with the agent tool. Replaces the previous list.
+                \\Takes agent type handles from blitz.add_agent or blitz.AGENT_GENERAL. An agent type without
+                \\subagents does not get the subagent tools, even when its tool set lists them.
+                ,
+                .ty = LuaType{ .function = .{
+                    .args = &.{ .{ .name = "agent_type", .ty = LuaType.integer }, .{ .name = "subagents", .ty = AgentTypeListDef } },
+                    .fn_ptr = LuaFnBind((struct {
+                        fn lua_fn(state: *c.lua_State, a: *r.app.App, agent_type: r.ContextFactory.AgentType, subagents: []const r.ContextFactory.AgentType) !void {
+                            if (try isToolVm(state)) return;
+                            try a.context_factory.setAgentSubagents(agent_type, subagents);
+                        }
+                    }).lua_fn, "set_agent_subagents"),
                 } },
             },
             .{

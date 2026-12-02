@@ -94,7 +94,7 @@ end, "help user")
 ---------------------------------------------------------------------------------------------------
 --- Sub agents
 ---------------------------------------------------------------------------------------------------
-blitz.add_agent({
+local code_reviewer = blitz.add_agent({
 	name = "code-reviewer",
 	description = [[
 Finds bugs, logic errors, edge cases, and correctness issues in code that
@@ -146,3 +146,5 @@ Do not overstate severity. Tone: matter-of-fact, no flattery, no filler.
 		blitz.tools.BASH,
 	},
 })
+
+blitz.set_agent_subagents(blitz.AGENT_GENERAL, { blitz.AGENT_GENERAL, code_reviewer })

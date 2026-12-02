@@ -76,6 +76,7 @@ pub const AgentDef = struct {
     in_agent_tool: bool = true,
     skills: skills_mod.Filter = .{},
     tools: AgentTools = .{},
+    subagents: AgentType.Set = .empty,
     model: ?AgentModelConfig = null,
 };
 
@@ -779,6 +780,7 @@ const ToolIter = struct {
                 const idx = self.i;
                 self.i += 1;
                 const tool = self.factory.findLoaded(tools.nameAt(idx)) orelse continue;
+                if (isWithheldSubagentTool(def, tool)) continue;
                 if (self.claim(tool.def.name)) return tool;
             }
             self.listed_tools_done = true;
@@ -790,6 +792,7 @@ const ToolIter = struct {
             self.i += 1;
             if (!en.flags.add_to_agents) continue;
             if (!en.flags.allowed_agents.contains(self.agent_type)) continue;
+            if (isWithheldSubagentTool(def, en.tool)) continue;
             if (self.claim(en.tool.def.name)) return en.tool;
         }
         return null;
@@ -807,6 +810,14 @@ const ToolIter = struct {
         return true;
     }
 };
+
+fn isWithheldSubagentTool(def: *const AgentDef, tool: r.tools.Tool) bool {
+    if (def.subagents.count() > 0) return false;
+    for (r.tools.subagents.SET_SUBAGENTS) |name| {
+        if (std.mem.eql(u8, tool.key(), name)) return true;
+    }
+    return false;
+}
 
 pub fn iter(self: *const Self, agent_type: AgentType) ToolIter {
     return .{ .factory = self, .agent_type = agent_type };
@@ -846,6 +857,19 @@ pub fn setAgentTools(self: *Self, agent_type: AgentType, names: []const []const 
         tools.name_lens[tools.len] = @intCast(name.len);
         tools.len += 1;
     }
+}
+
+pub fn setAgentSubagents(self: *Self, agent_type: AgentType, subagents: []const AgentType) !void {
+    var set: AgentType.Set = .empty;
+    for (subagents) |subagent| {
+        if (self.getAgent(subagent) == null) return error.UnknownAgent;
+        set.insert(subagent);
+    }
+    (self.getAgentMut(agent_type) orelse return error.UnknownAgent).subagents = set;
+}
+
+pub fn agentSubagents(self: *const Self, agent_type: AgentType) AgentType.Set {
+    return if (self.getAgent(agent_type)) |def| def.subagents else .empty;
 }
 
 pub fn setAgentSkills(self: *Self, agent_type: AgentType, filter: skills_mod.Filter) !void {

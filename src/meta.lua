@@ -912,6 +912,10 @@
 ---Names must match built-in tool names or names of tools registered via blitz.register_tool.
 ---Nested lists are toolsets and get flattened.
 ---@field set_agent_tools fun(agent_type: integer, tool_names: (string|string[])[])
+---Set the agent types an agent type can spawn with the agent tool. Replaces the previous list.
+---Takes agent type handles from blitz.add_agent or blitz.AGENT_GENERAL. An agent type without
+---subagents does not get the subagent tools, even when its tool set lists them.
+---@field set_agent_subagents fun(agent_type: integer, subagents: integer[])
 ---Restrict which skills an agent type can see and load. Pass false to
 ---disable skills, or a table with optional only and except lists.
 ---@field set_agent_skills fun(agent_type: integer, filter: boolean|BlitzSkillFilter)

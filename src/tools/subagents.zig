@@ -4,7 +4,7 @@ const inject = r.r.inject;
 const App = r.r.app.App;
 
 const MAX_SPAWNER_DEPTH = 1;
-const DEFAULT_AGENT_TYPE = @tagName(r.r.ContextFactory.AgentType.general);
+const AgentType = r.r.ContextFactory.AgentType;
 
 pub const SET_SUBAGENTS = [_][]const u8{
     AgentTool.def.name,
@@ -28,7 +28,7 @@ pub const AgentTool = r.Tool{
         \\  "properties": {
         \\      "description": {"type": "string", "description": "A short (3-5 word) description of the task"},
         \\      "prompt": {"type": "string", "description": "The task for the agent to perform"},
-        \\      "agent_type": {"type": "string", "description": "The type of specialized agent to use for this task. One name from the available agents catalogue. Defaults to general"},
+        \\      "agent_type": {"type": "string", "description": "The type of specialized agent to use for this task. One name from the available agents catalogue. Defaults to the first catalogue entry"},
         \\      "cwd": {"type": "string", "description": "The working directory of the agent. Defaults to current"}
         \\  },
         \\  "required": ["description", "prompt"]
@@ -100,9 +100,11 @@ fn runAgent(ctx: r.ToolContext, call: r.ToolCall) r.ToolResult {
     if (ctx.agent().depth > MAX_SPAWNER_DEPTH) return r.errResult(call, "max agent depth reached");
 
     const app = appOf(ctx);
-    const type_name = args.agent_type orelse DEFAULT_AGENT_TYPE;
-    const agent_type = findAgentType(app, type_name) orelse
-        return failure(ctx, call, "unknown agent type: {s}", .{type_name});
+    const parent_type: AgentType = @fromBackingInt(@intCast(ctx.agent().type_idx));
+    const spawn_type = resolveSpawnType(ctx.alloc, app, parent_type, args.agent_type) orelse
+        return failure(ctx, call, "unknown agent type: {s}", .{args.agent_type orelse "(none available)"});
+    const agent_type = spawn_type.agent_type;
+    const type_name = spawn_type.name;
 
     const id = spawn(ctx, app, .{
         .agent_type = agent_type,
@@ -150,10 +152,25 @@ fn spawn(ctx: r.ToolContext, app: *App, request: SpawnRequest) !r.r.AgentId {
     return id;
 }
 
-fn findAgentType(app: *App, name: []const u8) ?r.r.ContextFactory.AgentType {
+const SpawnType = struct { agent_type: AgentType, name: []const u8 };
+
+fn resolveSpawnType(alloc: std.mem.Allocator, app: *App, parent_type: AgentType, requested: ?[]const u8) ?SpawnType {
     app.lua_vm.vm_mu.lockUncancelable(app.io);
     defer app.lua_vm.vm_mu.unlock(app.io);
-    return app.context_factory.findAgentType(name);
+    const factory = app.context_factory;
+    const subagents = factory.agentSubagents(parent_type);
+    if (requested) |name| {
+        const agent_type = factory.findAgentType(name) orelse return null;
+        if (!subagents.contains(agent_type)) return null;
+        return .{ .agent_type = agent_type, .name = name };
+    }
+    var it = subagents.iterator();
+    while (it.next()) |agent_type| {
+        const def = factory.agentTypeAt(@backingInt(agent_type)) orelse continue;
+        if (!def.in_agent_tool) continue;
+        return .{ .agent_type = agent_type, .name = alloc.dupe(u8, def.name) catch return null };
+    }
+    return null;
 }
 
 fn runMessageAgent(ctx: r.ToolContext, call: r.ToolCall) r.ToolResult {
@@ -221,15 +238,16 @@ pub fn injectCatalog(w: *std.Io.Writer, app: *App, agent: *r.r.agent.Agent) !voi
     const count = blk: {
         app.lua_vm.vm_mu.lockUncancelable(app.io);
         defer app.lua_vm.vm_mu.unlock(app.io);
-        break :blk try writeCatalogRows(&rows.writer, app.context_factory);
+        break :blk try writeCatalogRows(&rows.writer, app.context_factory, @fromBackingInt(@intCast(agent.type_idx)));
     };
     try inject.emitCatalog(w, "available_agents", count, rows.written(), &agent.agent_catalog_digest, "");
 }
 
-fn writeCatalogRows(w: *std.Io.Writer, factory: *const r.r.ContextFactory) !usize {
+fn writeCatalogRows(w: *std.Io.Writer, factory: *const r.r.ContextFactory, parent_type: AgentType) !usize {
     var count: usize = 0;
-    for (0..factory.agentSlotCount()) |index| {
-        const def = factory.agentTypeAt(@intCast(index)) orelse continue;
+    var it = factory.agentSubagents(parent_type).iterator();
+    while (it.next()) |agent_type| {
+        const def = factory.agentTypeAt(@backingInt(agent_type)) orelse continue;
         if (!def.in_agent_tool) continue;
         try w.print("- `{s}`: ", .{def.name});
         try inject.writeCatalogField(w, std.mem.trim(u8, def.description, " \t\r\n"));
