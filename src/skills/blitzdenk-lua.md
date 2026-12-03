@@ -410,12 +410,13 @@ recommended ask options.
 ## MCP
 
 ```lua
-blitz.mcp.enable(blitz.mcp.add({
+local playwright = blitz.mcp.add({
     name = "playwright",
     command = "npx",
     args = { "-y", "@playwright/mcp@latest", "--browser=chromium" },
     tools_prefix = "pw_",
-}))
+})
+blitz.set_agent_mcp(blitz.AGENT_GENERAL, playwright)
 
 local linear = blitz.mcp.add({
     name = "linear",
@@ -427,9 +428,14 @@ local linear = blitz.mcp.add({
 
 Set exactly one of `url` or `command`.
 
+A server loads only when used. `blitz.set_agent_mcp(agent_type, mcp)` gives
+every agent of that type its tools; call it once per server. An agent with the
+`start_mcp` tool can start any registered server, and only that agent gets its
+tools.
+
 **OAuth** (`url` servers, no static key): the browser opens only when the
-user runs `/mcp connect <name>`. It authorizes if needed, enables the server,
-and reloads tools (`mcp_tools_reloaded`). `/mcp cancel` stops it. Dynamic
+user runs `/mcp connect <name>`. It authorizes if needed, starts the server
+for the main agent, and reloads tools (`mcp_tools_reloaded`). `/mcp cancel` stops it. Dynamic
 client registration runs when offered, else set `client_id`. Tokens live in
 `$XDG_STATE_HOME/blitzdenk/oauth/tokens.json` (default
 `~/.local/state/blitzdenk`), keyed by url, so a rename keeps the login.

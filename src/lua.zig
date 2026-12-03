@@ -1271,6 +1271,32 @@ pub const Blitz = LuaType{
                 } },
             },
             .{
+                .name = "set_agent_mcp",
+                .desc =
+                \\Give an agent type the tools of an MCP server. Every agent of that type gets them.
+                \\Call once per server. Agents of other types can still start it with the start_mcp tool,
+                \\which loads it for the calling agent only.
+                ,
+                .ty = LuaType{ .function = .{
+                    .args = &.{
+                        .{ .name = "agent_type", .ty = LuaType.integer },
+                        .{ .name = "mcp", .ty = LuaType.integer, .desc = "MCP handle from blitz.mcp.add" },
+                    },
+                    .fn_ptr = LuaFnBind((struct {
+                        fn lua_fn(state: *c.lua_State, a: *r.app.App, agent_type: r.ContextFactory.AgentType, mcp_id: u32) !void {
+                            if (try isToolVm(state)) return;
+                            _ = a.context_factory.agentTypeAt(@backingInt(agent_type)) orelse return error.UnknownAgent;
+                            const vm = a.lua_vm;
+                            if (mcp_id == 0 or mcp_id > vm.mcp_entries.items.len) return error.InvalidMcpId;
+                            const entry = &vm.mcp_entries.items[mcp_id - 1];
+                            if (entry.agent_types.contains(agent_type)) return;
+                            entry.agent_types.insert(agent_type);
+                            try a.cmd_queue.append(a.io, .reload_mcp);
+                        }
+                    }).lua_fn, "set_agent_mcp"),
+                } },
+            },
+            .{
                 .name = "set_capabilities",
                 .desc =
                 \\Register environment capability rules. Each rule names a binary; when it
@@ -2065,7 +2091,7 @@ const BlitzMcp = LuaType{
         .fields = &.{
             .{
                 .name = "add",
-                .desc = "Register an MCP server, stdio command or remote url. Disabled until explicitly enabled.",
+                .desc = "Register an MCP server, stdio command or remote url, and return its handle. It loads once an agent type gets it through blitz.set_agent_mcp or an agent starts it with the start_mcp tool.",
                 .ty = LuaType{
                     .function = .{
                         .args = &.{.{ .name = "def", .ty = McpServerDef }},
@@ -2113,24 +2139,6 @@ const BlitzMcp = LuaType{
                                 return @intCast(a.lua_vm.mcp_entries.items.len);
                             }
                         }).lua_fn, "add"),
-                    },
-                },
-            },
-            .{
-                .name = "enable",
-                .desc = "Enable an MCP server for this session.",
-                .ty = LuaType{
-                    .function = .{
-                        .args = &.{.{ .name = "mcp_id", .ty = LuaType.integer }},
-                        .fn_ptr = LuaFnBind((struct {
-                            fn lua_fn(_: *c.lua_State, a: *r.app.App, mcp_id: u32) !void {
-                                const vm = a.lua_vm;
-                                if (mcp_id == 0 or mcp_id > vm.mcp_entries.items.len) return error.InvalidMcpId;
-                                vm.mcp_entries.items[mcp_id - 1].enabled = true;
-                                vm.mcp_entries.items[mcp_id - 1].conf_enabled = true;
-                                try a.cmd_queue.append(a.io, .reload_mcp);
-                            }
-                        }).lua_fn, "mcp.enable"),
                     },
                 },
             },
@@ -3703,8 +3711,7 @@ pub const LuaMcpServerEntry = struct {
     client_secret: ?[]const u8 = null,
     scopes: [][]const u8 = &.{},
     redirect_port: u16 = r.oauth.DEFAULT_REDIRECT_PORT,
-    enabled: bool = false,
-    conf_enabled: bool = false,
+    agent_types: r.ContextFactory.AgentType.Set = .empty,
 };
 
 pub const LuaErrorSource = enum { config, action };
@@ -3982,22 +3989,20 @@ pub const LuaVm = struct {
         return out;
     }
 
-    pub fn getEnabledMcpServers(self: *LuaVm, alloc: Allocator) ![]@import("mcp.zig").ServerConfig {
-        const Cfg = @import("mcp.zig").ServerConfig;
-        var enabled_count: usize = 0;
+    pub fn getLoadableMcpServers(self: *LuaVm, alloc: Allocator, started: []const []const u8) ![]@import("mcp.zig").ServerConfig {
+        var out: std.ArrayList(@import("mcp.zig").ServerConfig) = .empty;
         for (self.mcp_entries.items) |*entry| {
-            if (entry.enabled) enabled_count += 1;
+            if (entry.agent_types.count() == 0 and !containsName(started, entry.name)) continue;
+            try out.append(alloc, mcpToConfig(entry));
         }
-        if (enabled_count == 0) return &.{};
+        return out.items;
+    }
 
-        const out = try alloc.alloc(Cfg, enabled_count);
-        var out_index: usize = 0;
-        for (self.mcp_entries.items) |*entry| {
-            if (!entry.enabled) continue;
-            out[out_index] = mcpToConfig(entry);
-            out_index += 1;
+    fn containsName(names: []const []const u8, name: []const u8) bool {
+        for (names) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) return true;
         }
-        return out;
+        return false;
     }
 
     fn mcpToConfig(entry: *LuaMcpServerEntry) @import("mcp.zig").ServerConfig {
@@ -4015,6 +4020,7 @@ pub const LuaVm = struct {
             .client_secret = entry.client_secret,
             .scopes = entry.scopes,
             .redirect_port = entry.redirect_port,
+            .agent_types = entry.agent_types,
         };
     }
 
@@ -4022,18 +4028,9 @@ pub const LuaVm = struct {
         return mcpToConfig(self.findMcp(name) orelse return null);
     }
 
-    pub fn disableAllMcp(self: *LuaVm) void {
-        for (self.mcp_entries.items) |*entry| entry.enabled = entry.conf_enabled;
-    }
-
-    pub fn hasMcp(self: *LuaVm, name: []const u8) bool {
-        return self.findMcp(name) != null;
-    }
-
-    pub fn enableMcp(self: *LuaVm, name: []const u8) bool {
-        const entry = self.findMcp(name) orelse return false;
-        entry.enabled = true;
-        return true;
+    pub fn mcpName(self: *LuaVm, name: []const u8) ?[]const u8 {
+        const entry = self.findMcp(name) orelse return null;
+        return entry.name;
     }
 
     pub fn publishAvailableSystems(self: *LuaVm, factory: *r.ContextFactory) !void {

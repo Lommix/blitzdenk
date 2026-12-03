@@ -7,7 +7,7 @@ const r = @import("root.zig");
 pub const StartMcpTool = r.r.tools.Tool{
     .def = .{
         .name = "start_mcp",
-        .description = "Start one configured MCP server by name and add its tools to this session.",
+        .description = "Start one configured MCP server by name and add its tools to this agent.",
         .prompt_snippet = "Start an MCP server",
         .parameters_schema =
         \\{"type":"object","properties":{"name":{"type":"string","description":"Configured MCP name"}},"required":["name"]}
@@ -32,11 +32,11 @@ fn startMcp(ctx: r.r.tools.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutp
 
     app.lua_vm.vm_mu.lockUncancelable(ctx.io);
     defer app.lua_vm.vm_mu.unlock(ctx.io);
-    if (!app.lua_vm.hasMcp(args.name)) {
+    const server = app.lua_vm.mcpName(args.name) orelse {
         const msg = std.fmt.allocPrint(ctx.alloc, "unknown MCP name: {s}", .{args.name}) catch "unknown MCP name";
         return r.errResult(call, msg);
-    }
-    app.cmd_queue.append(ctx.io, .{ .start_mcp = .{ .name = args.name } }) catch |err| {
+    };
+    app.cmd_queue.append(ctx.io, .{ .start_mcp = .{ .agent_id = ctx.base.self_id, .name = server } }) catch |err| {
         const msg = std.fmt.allocPrint(ctx.alloc, "failed to queue MCP reload: {s}", .{@errorName(err)}) catch "failed to queue MCP reload";
         return r.errResult(call, msg);
     };

@@ -112,6 +112,7 @@ pub const Agent = struct {
     skill_catalog_digest: ?u64 = null,
     capability_catalog_digest: ?u64 = null,
     mcp_catalog_digest: ?u64 = null,
+    started_mcps: std.ArrayList([]const u8) = .empty,
     agent_catalog_digest: ?u64 = null,
     lua_hook_digests: inject.LuaHookDigests = .{},
     lua_reload_generation_seen: u64 = 0,
@@ -256,6 +257,15 @@ pub const Agent = struct {
             .execute_ctx = tool.execute_ctx,
         };
         self.tools = cloned;
+    }
+
+    pub fn startMcp(self: *Agent, name: []const u8) !bool {
+        for (self.started_mcps.items) |started| {
+            if (std.mem.eql(u8, started, name)) return false;
+        }
+        const alloc = self.state_arena.allocator();
+        try self.started_mcps.append(alloc, try alloc.dupe(u8, name));
+        return true;
     }
 
     pub fn markToolsDirty(self: *Agent) void {

@@ -860,7 +860,6 @@ pub const App = struct {
         self.view.clearRunHits(self.gpa);
         self.view.invalidateRenderCache();
         self.context_factory.resetLoadedTools() catch {};
-        self.lua_vm.disableAllMcp();
         self.lua_state.reset(self.io, self.gpa);
         _ = self.event_bus.emit(self, .session_reset);
         self.reloadMcpTools() catch {};
@@ -1347,8 +1346,39 @@ pub const App = struct {
         self.lua_vm.vm_mu.lockUncancelable(self.io);
         defer self.lua_vm.vm_mu.unlock(self.io);
 
-        const servers = try self.lua_vm.getEnabledMcpServers(alloc);
+        const servers = try self.loadableMcpServers(alloc);
         self.loadMcpTools(servers);
+    }
+
+    pub fn loadableMcpServers(self: *App, alloc: std.mem.Allocator) ![]r.mcp.ServerConfig {
+        var started: std.ArrayList([]const u8) = .empty;
+        for (&self.registry.slots) |*slot| {
+            const state = slot.state.load(.acquire);
+            if (state == .free or state == .reserved) continue;
+            try started.appendSlice(alloc, slot.agent.?.started_mcps.items);
+        }
+        return self.lua_vm.getLoadableMcpServers(alloc, started.items);
+    }
+
+    pub fn startMcpForAgent(self: *App, agent_id: r.AgentId, name: []const u8) !void {
+        if (try self.markMcpStarted(agent_id, name)) try self.reloadMcpTools();
+    }
+
+    fn markMcpStarted(self: *App, agent_id: r.AgentId, name: []const u8) !bool {
+        self.lua_vm.vm_mu.lockUncancelable(self.io);
+        defer self.lua_vm.vm_mu.unlock(self.io);
+        const agent = self.registry.get(agent_id) orelse return false;
+        const server = self.lua_vm.mcpName(name) orelse return false;
+        return agent.startMcp(server);
+    }
+
+    fn connectMcpForMainAgent(self: *App, name: []const u8) void {
+        if (self.main_agent_id) |main_id| {
+            _ = self.markMcpStarted(main_id, name) catch |err| {
+                self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: start failed: {s}", .{ name, @errorName(err) }) catch {};
+            };
+        }
+        self.reloadMcpTools() catch {};
     }
 
     pub fn loadMcpTools(self: *App, servers: []const r.mcp.ServerConfig) void {
@@ -1375,10 +1405,9 @@ pub const App = struct {
         };
         const store_dir = self.mcp_manager.token_dir;
         if (!r.mcp.wantsOAuth(cfg) or store_dir == null) {
-            _ = self.lua_vm.enableMcp(name);
             self.lua_vm.vm_mu.unlock(self.io);
             self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: enabled", .{name}) catch {};
-            self.reloadMcpTools() catch {};
+            self.connectMcpForMainAgent(name);
             return;
         }
         self.cancelMcpAuth();
@@ -1419,13 +1448,8 @@ pub const App = struct {
         }
         switch (task.outcome) {
             .authorized, .no_auth_needed => {
-                {
-                    self.lua_vm.vm_mu.lockUncancelable(self.io);
-                    defer self.lua_vm.vm_mu.unlock(self.io);
-                    _ = self.lua_vm.enableMcp(task.name());
-                }
                 self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: authorized", .{task.name()}) catch {};
-                self.reloadMcpTools() catch {};
+                self.connectMcpForMainAgent(task.name());
             },
             .failed => self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: auth failed: {s}", .{ task.name(), task.err_kind.text() }) catch {},
         }

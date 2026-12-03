@@ -23,6 +23,7 @@ pub const ServerConfig = struct {
     client_secret: ?[]const u8 = null,
     scopes: []const []const u8 = &.{},
     redirect_port: u16 = r.oauth.DEFAULT_REDIRECT_PORT,
+    agent_types: r.ContextFactory.AgentType.Set = .empty,
 };
 
 pub const ServerState = enum { loaded, auth_required, failed };
@@ -191,7 +192,7 @@ pub const Manager = struct {
                     },
                     .func = &toolTrampoline,
                 },
-                .flags = .{ .allowed_agents = .full, .add_to_agents = true },
+                .flags = .{ .allowed_agents = cfg.agent_types, .add_to_agents = true, .mcp_server = cfg.name },
             });
         }
     }

@@ -92,6 +92,7 @@ pub const Command = union(enum) {
     };
 
     pub const StartArgs = struct {
+        agent_id: r.AgentId,
         name: []const u8,
     };
 
@@ -262,8 +263,7 @@ pub const Command = union(enum) {
                 try app.reloadMcpTools();
             },
             .start_mcp => |arg| {
-                if (!app.lua_vm.enableMcp(arg.name)) return;
-                try app.reloadMcpTools();
+                try app.startMcpForAgent(arg.agent_id, arg.name);
             },
             .spawn_agent => |arg| {
                 try app.waitForMcpTools();

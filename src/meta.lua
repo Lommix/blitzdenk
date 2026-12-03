@@ -26,10 +26,8 @@
 ---@field redirect_port? integer
 
 ---@class BlitzMcp
----Register an MCP server, stdio command or remote url. Disabled until explicitly enabled.
+---Register an MCP server, stdio command or remote url, and return its handle. It loads once an agent type gets it through blitz.set_agent_mcp or an agent starts it with the start_mcp tool.
 ---@field add fun(def: BlitzMcpServerDef): integer
----Enable an MCP server for this session.
----@field enable fun(mcp_id: integer)
 
 ---@class BlitzJson
 ---Encode a Lua value as JSON.
@@ -919,6 +917,10 @@
 ---Restrict which skills an agent type can see and load. Pass false to
 ---disable skills, or a table with optional only and except lists.
 ---@field set_agent_skills fun(agent_type: integer, filter: boolean|BlitzSkillFilter)
+---Give an agent type the tools of an MCP server. Every agent of that type gets them.
+---Call once per server. Agents of other types can still start it with the start_mcp tool,
+---which loads it for the calling agent only.
+---@field set_agent_mcp fun(agent_type: integer, mcp: integer)
 ---Register environment capability rules. Each rule names a binary; when it
 ---resolves through the exec pool, the rule line lands in the injected
 ---env_capabilities catalogue of agents that own the bash tool. Binaries

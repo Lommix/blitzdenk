@@ -94,6 +94,7 @@ pub const AgentType = enum(u6) {
 pub const ToolFlags = struct {
     allowed_agents: AgentType.Set,
     add_to_agents: bool = false,
+    mcp_server: ?[]const u8 = null,
 
     pub const all = ToolFlags{ .allowed_agents = .full };
 };
@@ -656,7 +657,9 @@ pub fn add(self: *Self, tool: r.tools.Tool, flags: ToolFlags) !void {
     owned.def.prompt_snippet = if (tool.def.prompt_snippet) |text| try alloc.dupe(u8, text) else null;
     owned.def.prompt_guidelines = if (tool.def.prompt_guidelines) |text| try alloc.dupe(u8, text) else null;
     owned.def.nested_tools = if (tool.def.nested_tools) |grants| try dupNameList(alloc, grants) else null;
-    try self.loaded_tools.append(self.alloc, .{ .tool = owned, .flags = flags });
+    var owned_flags = flags;
+    owned_flags.mcp_server = if (flags.mcp_server) |server| try alloc.dupe(u8, server) else null;
+    try self.loaded_tools.append(self.alloc, .{ .tool = owned, .flags = owned_flags });
 }
 
 pub fn availableMcpNames(self: *const Self) []const []const u8 {
@@ -719,6 +722,7 @@ fn refreshAgentToolsInternal(self: *const Self, agent: *r.agent.Agent, base: r.t
     var count: usize = 0;
     const vision = agent.flags.vision;
     var it = self.iter(@fromBackingInt(@intCast(agent.type_idx)));
+    it.started_mcps = agent.started_mcps.items;
     while (it.next()) |tool| {
         if (tool.def.requires_vision and !vision) continue;
         definitions[count] = tool;
@@ -767,6 +771,7 @@ const ToolIter = struct {
     agent_type: AgentType,
     /// Skip tools added to every agent.
     listed_only: bool = false,
+    started_mcps: []const []const u8 = &.{},
     i: u32 = 0,
     listed_tools_done: bool = false,
     seen: [MAX_AGENT_TOOLS][]const u8 = undefined,
@@ -791,11 +796,19 @@ const ToolIter = struct {
             const en = self.factory.loaded_tools.items[self.i];
             self.i += 1;
             if (!en.flags.add_to_agents) continue;
-            if (!en.flags.allowed_agents.contains(self.agent_type)) continue;
+            if (!en.flags.allowed_agents.contains(self.agent_type) and !self.startedMcpProvides(en.flags)) continue;
             if (isWithheldSubagentTool(def, en.tool)) continue;
             if (self.claim(en.tool.def.name)) return en.tool;
         }
         return null;
+    }
+
+    fn startedMcpProvides(self: *const ToolIter, flags: ToolFlags) bool {
+        const server = flags.mcp_server orelse return false;
+        for (self.started_mcps) |started| {
+            if (std.mem.eql(u8, started, server)) return true;
+        }
+        return false;
     }
 
     /// Record an exposed name; false when an earlier tool already took it.

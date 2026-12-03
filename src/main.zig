@@ -1552,7 +1552,7 @@ fn hotReloadLua(
         for (lua_tools) |tool| try context_factory.add(tool, .all);
         context_factory.precalcGeneralPromptSize(&app.config);
 
-        const reloaded_mcp_servers = app.lua_vm.getEnabledMcpServers(arena) catch |err| {
+        const reloaded_mcp_servers = app.loadableMcpServers(arena) catch |err| {
             std.log.scoped(.mcp).err("failed to load MCP server defs {any}", .{err});
             if (reload_requested) {
                 app.lua_reload_failed.store(true, .release);
