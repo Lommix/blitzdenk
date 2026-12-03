@@ -777,6 +777,16 @@ pub const Blitz = LuaType{
                     }
                 }).lua_fn, "list_agent_types"),
             } } },
+            .{ .name = "get_agent_type", .desc = "Return the handle of a configured agent type by name, or nil when no type has that name.", .ty = LuaType{ .function = .{
+                .args = &.{.{ .name = "name", .ty = LuaType.string }},
+                .ret = &AgentIdOrNilDef,
+                .fn_ptr = LuaFnBind((struct {
+                    fn lua_fn(a: *r.app.App, name: []const u8) !?u32 {
+                        const agent_type = a.context_factory.findAgentType(name) orelse return null;
+                        return @intCast(@backingInt(agent_type));
+                    }
+                }).lua_fn, "get_agent_type"),
+            } } },
             .{ .name = "has_tool", .desc = "Return true when the tool is in the effective tool set of an agent type. Counts listed tools and tools added to every agent.", .ty = LuaType{ .function = .{
                 .args = &.{ .{ .name = "agent_type", .ty = LuaType.integer }, .{ .name = "tool", .ty = LuaType.string } },
                 .ret = &LuaBool,

@@ -191,7 +191,10 @@ blitz.agent.spawn({
 - In a sandbox VM `add_agent` looks the name up and returns the live
   handle, so a module local set at load stays valid in hooks and tools. An
   unknown name returns 0, which spawns `general`.
-- `blitz.list_agent_types()` maps type names from tool arguments to handles.
+- `blitz.get_agent_type(name)` returns a configured type's handle, or nil.
+  Use it to bind MCP servers or tools from a project config when the type
+  is registered in the global config. `blitz.list_agent_types()` maps type
+  names from tool arguments to handles.
 - `blitz.set_agent_subagents(type, { blitz.AGENT_GENERAL, researcher })`
   sets the types an agent type can spawn with `blitz.tools.AGENT`. Without
   it the type gets no subagent tools. `blitz.agent.spawn` is not restricted.

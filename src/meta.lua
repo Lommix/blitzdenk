@@ -870,6 +870,8 @@
 ---@field list_agents fun(): BlitzAgentRow[]
 ---Snapshot every configured agent type as a list of BlitzAgentTypeRow, in slot order. Safe in tool vms while the config loads; agent types only change on reload.
 ---@field list_agent_types fun(): BlitzAgentTypeRow[]
+---Return the handle of a configured agent type by name, or nil when no type has that name.
+---@field get_agent_type fun(name: string): integer|nil
 ---Return true when the tool is in the effective tool set of an agent type. Counts listed tools and tools added to every agent.
 ---@field has_tool fun(agent_type: integer, tool: string): boolean
 ---Exit the agent loop with a message.
