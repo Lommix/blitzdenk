@@ -10,10 +10,6 @@ const bench_height: u16 = 40;
 const settled_entry_count: usize = 200;
 const measured_frames: usize = 400;
 
-fn nowNs(io: std.Io) i128 {
-    return @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds);
-}
-
 const user_markdown_head =
     \\## Release notes
     \\The pipeline now streams parts as they arrive.
@@ -81,7 +77,7 @@ fn buildTranscript(app: *App, agent: *r.agent.Agent, arena: std.mem.Allocator) !
 }
 
 fn runScenario(app: *App, buf: *r.tui.Buffer, previous: *r.tui.Buffer, dirty: bool, io: std.Io) u64 {
-    const start = nowNs(io);
+    const start = r.util.nowNs(io, .awake);
     for (0..measured_frames) |_| {
         app.dirty = dirty;
         buf.clear();
@@ -90,7 +86,7 @@ fn runScenario(app: *App, buf: *r.tui.Buffer, previous: *r.tui.Buffer, dirty: bo
         app.dirty = false;
         @memcpy(previous.cells, buf.cells);
     }
-    const end = nowNs(io);
+    const end = r.util.nowNs(io, .awake);
     return @intCast(end - start);
 }
 
@@ -162,7 +158,7 @@ pub fn main(init: std.process.Init) !void {
     defer buf.deinit();
     var previous = try r.tui.Buffer.init(gpa, buf.rect);
     defer previous.deinit();
-    app.view.frame_snapshot = &previous;
+    app.view.frame_snapshot.buffer = &previous;
 
     printLine(io, "render bench  {d}x{d}  {d} settled entries + 1 running tool block", .{ bench_width, bench_height, settled_entry_count });
 

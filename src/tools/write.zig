@@ -31,9 +31,9 @@ const Args = struct {
 
 fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
     const alloc = ctx.alloc;
-    const args = r.parseArgs(Args, ctx, call) orelse return r.errResult(call, "invalid JSON arguments: expected {\"file_path\": \"...\", \"content\": \"...\"}");
+    const args = r.parseArgs(Args, ctx, call) orelse return r.errResult("invalid JSON arguments: expected {\"file_path\": \"...\", \"content\": \"...\"}");
 
-    const app: *@import("../app.zig").App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
 
     var buf: [128]u8 = undefined;
     var w = r.tui.AnsiWriter.init(&buf);
@@ -41,13 +41,13 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
     w.styled(.{ .fg = app.theme.muted }, args.file_path);
     r.setToolStatus(ctx, call, w.finish()) catch {};
 
-    if (args.file_path.len == 0) return r.errResult(call, "path is empty");
+    if (args.file_path.len == 0) return r.errResult("path is empty");
 
     const resolved = std.fs.path.resolve(alloc, &.{ ctx.base.cwd, args.file_path }) catch
-        return r.errResult(call, "failed to resolve path");
+        return r.errResult("failed to resolve path");
 
     const lock = &r.file_mutex;
-    lock.lock(ctx.io) catch return r.errResult(call, "failed to lock file");
+    lock.lock(ctx.io) catch return r.errResult("failed to lock file");
     defer lock.unlock(ctx.io);
 
     const before: ?[]const u8 = if (r.readFileCapped(ctx, resolved, r.r.exec.MAX_OUTPUT) catch null) |text|
@@ -60,16 +60,16 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
         .after = args.content,
         .path = args.file_path,
     } });
-    if (r.permissionDenied(ctx, call, decision, "write", "write")) |res| return res;
+    if (r.permissionDenied(ctx, decision, "write", "write")) |res| return res;
 
-    if (ctx.isCanceled()) return r.errResult(call, "canceled");
+    if (ctx.isCanceled()) return r.errResult("canceled");
 
     r.atomicWrite(ctx.io, resolved, args.content) catch |err|
-        return r.errResult(call, r.fsFailure(ctx, "failed to write", resolved, err));
+        return r.errResult(r.fsFailure(ctx, "failed to write", resolved, err));
 
     r.writeToolChangedStatus(ctx, call, "write", before, args.content, args.file_path);
 
     const msg = std.fmt.allocPrint(ctx.alloc, "Successfully wrote {d} bytes to {s}", .{ args.content.len, args.file_path }) catch
         "write failed";
-    return r.okResult(call, msg);
+    return r.okResult(msg);
 }

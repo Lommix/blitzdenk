@@ -10,12 +10,7 @@ const AgentId = @import("agent-id").AgentId;
 const permissions = @import("permissions");
 const agent_mod = @import("../agent.zig");
 const registry_mod = @import("../agent_registry.zig");
-
-pub const Display = struct {
-    ctx: ?*anyopaque = null,
-    status: ?*const fn (?*anyopaque, AgentId, []const u8, []const u8) void = null,
-    child: ?*const fn (?*anyopaque, AgentId, []const u8, AgentId) void = null,
-};
+const App = @import("../app.zig").App;
 
 pub const Owner = struct {
     agent_id: AgentId,
@@ -28,8 +23,7 @@ pub const BaseContext = struct {
     self_id: AgentId,
     cwd: []const u8,
     permissions: permissions.Handler = .{},
-    display: Display = .{},
-    app: ?*anyopaque = null,
+    app: *App,
     owner: ?Owner = null,
 };
 
@@ -73,13 +67,8 @@ pub const Context = struct {
         return request.state;
     }
 
-    pub fn setStatus(self: Context, call_id: []const u8, value: []const u8) void {
-        if (self.base.display.status) |status| status(self.base.display.ctx, self.base.self_id, call_id, value);
-    }
-
-    pub fn setChild(self: Context, call_id: []const u8, child_id: AgentId) void {
-        const target = self.owner(call_id);
-        if (self.base.display.child) |child| child(self.base.display.ctx, target.agent_id, target.call_id, child_id);
+    pub fn app(self: Context) *App {
+        return self.base.app;
     }
 
     pub fn owner(self: Context, call_id: []const u8) Owner {
@@ -116,15 +105,9 @@ const Binding = struct {
     execute: ToolFn,
 };
 
-pub fn install(agent: *agent_mod.Agent, base: BaseContext, definitions: []const Definition) !void {
-    try installInternal(agent, base, definitions, false);
-}
+pub const InstallMode = enum { idle, live };
 
-pub fn installLive(agent: *agent_mod.Agent, base: BaseContext, definitions: []const Definition) !void {
-    try installInternal(agent, base, definitions, true);
-}
-
-fn installInternal(agent: *agent_mod.Agent, base: BaseContext, definitions: []const Definition, live: bool) !void {
+pub fn install(agent: *agent_mod.Agent, base: BaseContext, definitions: []const Definition, mode: InstallMode) !void {
     const alloc = agent.state_arena.allocator();
     const bindings = try alloc.alloc(Binding, definitions.len);
     const tools = try alloc.alloc(sdk.Tool, definitions.len);
@@ -138,7 +121,10 @@ fn installInternal(agent: *agent_mod.Agent, base: BaseContext, definitions: []co
             .execute_ctx = &bindings[index],
         };
     }
-    if (live) try agent.setToolsLive(tools) else try agent.setTools(tools);
+    switch (mode) {
+        .idle => try agent.setTools(tools),
+        .live => try agent.setToolsLive(tools),
+    }
 }
 
 pub fn nestedTool(name: []const u8, func: ToolFn, base: BaseContext, alloc: std.mem.Allocator) !sdk.Tool {
@@ -148,22 +134,25 @@ pub fn nestedTool(name: []const u8, func: ToolFn, base: BaseContext, alloc: std.
 }
 
 pub fn runWithOwner(tool: sdk.Tool, alloc: std.mem.Allocator, io: std.Io, call: sdk.ToolCall, owner: Owner) !sdk.ToolOutput {
-    var output = if (tool.execute != trampoline) blk: {
-        break :blk try tool.run(alloc, io, call);
-    } else blk: {
-        const binding: *const Binding = @ptrCast(@alignCast(tool.execute_ctx.?));
-        var base = binding.base;
-        base.owner = owner;
-        break :blk binding.execute(.{ .alloc = alloc, .io = io, .base = base }, call);
-    };
-    output.content = display.capOutput(io, alloc, call.id, output.content);
-    return output;
+    if (tool.execute != trampoline) {
+        var output = try tool.run(alloc, io, call);
+        output.content = display.capOutput(io, alloc, call.id, output.content);
+        return output;
+    }
+    const binding: *const Binding = @ptrCast(@alignCast(tool.execute_ctx.?));
+    var base = binding.base;
+    base.owner = owner;
+    return runBound(binding.execute, .{ .alloc = alloc, .io = io, .base = base }, call);
 }
 
 fn trampoline(ctx: ?*anyopaque, alloc: std.mem.Allocator, io: std.Io, call: sdk.ToolCall) anyerror!sdk.ToolOutput {
     const binding: *Binding = @ptrCast(@alignCast(ctx.?));
-    var output = binding.execute(.{ .alloc = alloc, .io = io, .base = binding.base }, call);
-    output.content = display.capOutput(io, alloc, call.id, output.content);
+    return runBound(binding.execute, .{ .alloc = alloc, .io = io, .base = binding.base }, call);
+}
+
+fn runBound(execute: ToolFn, context: Context, call: sdk.ToolCall) sdk.ToolOutput {
+    var output = execute(context, call);
+    output.content = display.capOutput(context.io, context.alloc, call.id, output.content);
     return output;
 }
 
@@ -205,7 +194,8 @@ test "SDK tool trampoline preserves call context and output" {
         .exec_pool = &exec_pool,
         .self_id = id,
         .cwd = "/tmp",
-    }, &.{.{ .def = .{ .name = "test" }, .func = Fixture.execute }});
+        .app = undefined,
+    }, &.{.{ .def = .{ .name = "test" }, .func = Fixture.execute }}, .idle);
     const output = try agent.tools[0].run(std.testing.allocator, std.testing.io, .{ .id = "call", .name = "test", .input = "{}" });
     try std.testing.expectEqualStrings("done", output.content);
     try std.testing.expect(output.exit_loop);

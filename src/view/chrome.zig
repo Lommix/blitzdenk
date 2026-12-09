@@ -80,8 +80,8 @@ pub fn renderStatusBar(app: *App, area: r.tui.Rect, buf: *r.tui.Buffer) void {
 }
 
 fn statusBarLine(app: *App, alloc: std.mem.Allocator) !r.tui.Line {
-    if (app.lua_status_bar_enabled and app.lua_status_bar_cache_len > 0) {
-        const parsed = try r.tui.Text.fromAnsi(alloc, app.lua_status_bar_cache[0..app.lua_status_bar_cache_len]);
+    if (app.lua_status_bar.text()) |status_text| {
+        const parsed = try r.tui.Text.fromAnsi(alloc, status_text);
         if (parsed.lines.items.len > 0) {
             var line = parsed.lines.items[0];
             line.style = .{ .fg = app.theme.muted };
@@ -91,7 +91,7 @@ fn statusBarLine(app: *App, alloc: std.mem.Allocator) !r.tui.Line {
     }
 
     const usage = app.registry.usage();
-    const prompt_tokens = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+    const prompt_tokens = usage.contextTokens();
     const hit_percent: f64 = if (prompt_tokens > 0)
         @as(f64, @floatFromInt(usage.cache_read_tokens)) / @as(f64, @floatFromInt(prompt_tokens)) * 100
     else
@@ -149,12 +149,12 @@ fn sessionCost(app: *App, alloc: std.mem.Allocator) f64 {
 }
 
 pub fn refreshLuaStatusBar(app: *App) void {
-    if (!app.lua_status_bar_enabled) return;
+    if (!app.lua_status_bar.enabled) return;
     if (app.input_mode == .wizard) return;
     if (app.lua_vm.vm_mu.tryLock()) {
         defer app.lua_vm.vm_mu.unlock(app.io);
-        if (app.lua_vm.renderStatusBar(&app.lua_status_bar_cache)) |status| {
-            app.lua_status_bar_cache_len = status.len;
+        if (app.lua_vm.renderStatusBar(&app.lua_status_bar.buf)) |status| {
+            app.lua_status_bar.len = status.len;
         }
     }
 }
@@ -167,13 +167,18 @@ pub fn drawLuaCanvases(app: *App, buf: *r.tui.Buffer) void {
     defer vm.vm_mu.unlock(app.io);
     for (scene.canvas_draws.items) |canvas| {
         scene.lock();
-        const func_ref = if (scene.get(canvas.id)) |node| node.draw_ref else r.view.scene.NO_REF;
+        const func_ref = if (scene.get(canvas.id)) |node| switch (node.content) {
+            .canvas => |draw_ref| draw_ref,
+            else => r.view.scene.NO_REF,
+        } else r.view.scene.NO_REF;
         scene.unlock();
         if (func_ref == r.view.scene.NO_REF) continue;
         buf.fill(canvas.rect, .{ .style = .{ .bg = canvas.bg } });
         if (r.lua.invokeCanvasDraw(vm, func_ref, canvas.rect, buf, &app.theme, app.frame_count)) continue;
         scene.lock();
-        if (scene.get(canvas.id)) |node| node.draw_ref = r.view.scene.NO_REF;
+        if (scene.get(canvas.id)) |node| if (node.content == .canvas) {
+            node.content.canvas = r.view.scene.NO_REF;
+        };
         scene.unlock();
         r.c.luaL_unref(vm.L, r.c.LUA_REGISTRYINDEX, func_ref);
     }
@@ -212,7 +217,7 @@ fn luaErrorParagraph(arena: std.mem.Allocator, msg: []const u8, style: r.tui.Sty
 }
 
 pub fn luaErrorHeight(app: *App, arena: std.mem.Allocator, width: u16, max_height: u16) !u16 {
-    const now_ns = std.Io.Clock.Timestamp.now(app.io, .awake).raw.nanoseconds;
+    const now_ns = r.util.nowNs(app.io, .awake);
     if (!app.lua_vm.errorAlive(now_ns)) return 0;
     const msg = app.lua_vm.getLastError();
     if (msg.len == 0 or width == 0 or max_height == 0) return 0;
@@ -223,7 +228,7 @@ pub fn luaErrorHeight(app: *App, arena: std.mem.Allocator, width: u16, max_heigh
 
 pub fn renderLuaError(app: *App, arena: std.mem.Allocator, area: r.tui.Rect, buf: *r.tui.Buffer) !void {
     if (area.width == 0 or area.height == 0) return;
-    const now_ns = std.Io.Clock.Timestamp.now(app.io, .awake).raw.nanoseconds;
+    const now_ns = r.util.nowNs(app.io, .awake);
     if (!app.lua_vm.errorAlive(now_ns)) return;
     const msg = app.lua_vm.getLastError();
     if (msg.len == 0) return;

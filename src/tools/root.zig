@@ -82,7 +82,7 @@ pub fn pathFailure(ctx: ToolContext, message: []const u8, path: []const u8) []co
 }
 
 pub fn setToolStatusPrint(ctx: ToolContext, call: ToolCall, comptime fmt: []const u8, args: anytype) void {
-    const app: *r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     var buf: [STATUS_BUF]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     w.print(fmt, args) catch {};
@@ -90,7 +90,7 @@ pub fn setToolStatusPrint(ctx: ToolContext, call: ToolCall, comptime fmt: []cons
 }
 
 pub fn setToolStatus(ctx: ToolContext, call: ToolCall, text: []const u8) !void {
-    const app: *r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     try app.setToolStatus(ctx.base.self_id, call.id, text);
 }
 
@@ -142,7 +142,7 @@ pub fn writeToolChangedStatus(
     after: []const u8,
     path: []const u8,
 ) void {
-    const app: *r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     const stat = diffStat(before, after, ctx.alloc) orelse DiffStat{};
 
     var buf: [STATUS_BUF]u8 = undefined;
@@ -168,13 +168,13 @@ pub fn writeToolChangedStatus(
 }
 
 pub fn addToolChild(ctx: ToolContext, call: ToolCall, child_id: r.AgentId) void {
-    const app: *r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     const owner = ctx.owner(call.id);
     app.addToolChild(owner.agent_id, owner.call_id, child_id) catch {};
 }
 
 pub fn markConfigTouched(ctx: ToolContext, resolved: []const u8) void {
-    const app: *r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     if (app.lua_config_abs) |abs| {
         if (std.mem.eql(u8, resolved, abs)) {
             app.requestLuaReload();
@@ -190,14 +190,14 @@ pub fn markConfigTouched(ctx: ToolContext, resolved: []const u8) void {
     }
 }
 
-pub fn errResult(_: ToolCall, msg: []const u8) ToolResult {
+pub fn errResult(msg: []const u8) ToolResult {
     return .{
         .content = msg,
         .is_error = true,
     };
 }
 
-pub fn okResult(_: ToolCall, content: []const u8) ToolResult {
+pub fn okResult(content: []const u8) ToolResult {
     return .{
         .content = content,
     };
@@ -226,20 +226,19 @@ pub fn toCrlf(alloc: std.mem.Allocator, lf_text: []const u8) ![]u8 {
 
 pub fn permissionDenied(
     ctx: ToolContext,
-    call: ToolCall,
     decision: r.permissions.State,
     comptime tool: []const u8,
     comptime feedback_subject: []const u8,
 ) ?ToolResult {
     return switch (decision) {
         .approved => null,
-        .denied => errResult(call, "User declined " ++ tool ++ ". Change the approach or ask the user before retrying."),
-        .message => |txt| errResult(call, std.fmt.allocPrint(
+        .denied => errResult("User declined " ++ tool ++ ". Change the approach or ask the user before retrying."),
+        .message => |txt| errResult(std.fmt.allocPrint(
             ctx.alloc,
             "User declined " ++ feedback_subject ++ " and left feedback: {s}\nChange the approach or ask the user before retrying.",
             .{txt},
         ) catch txt),
-        else => errResult(call, "permission unresolved"),
+        else => errResult("permission unresolved"),
     };
 }
 
@@ -251,8 +250,6 @@ pub fn replaceAll(input: []const u8, needle: []const u8, replacement: []const u8
     return buffer[0..out_len];
 }
 
-pub const truncateOutputToOwned = display.truncateOutputToOwned;
-pub const truncateOutputToOwnedSpill = display.truncateOutputToOwnedSpill;
 pub const isOversized = display.isOversized;
 pub const writeSpillFile = display.writeSpillFile;
 pub const capOutput = display.capOutput;

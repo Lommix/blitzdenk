@@ -175,6 +175,25 @@ pub const Usage = struct {
         self.cache_read_tokens += other.cache_read_tokens;
         self.cache_write_tokens += other.cache_write_tokens;
     }
+
+    pub fn since(self: Usage, previous: Usage) Usage {
+        return .{
+            .input_tokens = self.input_tokens -| previous.input_tokens,
+            .output_tokens = self.output_tokens -| previous.output_tokens,
+            .total_tokens = self.total_tokens -| previous.total_tokens,
+            .reasoning_tokens = self.reasoning_tokens -| previous.reasoning_tokens,
+            .cache_read_tokens = self.cache_read_tokens -| previous.cache_read_tokens,
+            .cache_write_tokens = self.cache_write_tokens -| previous.cache_write_tokens,
+        };
+    }
+
+    pub fn contextTokens(self: Usage) u64 {
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+    }
+
+    pub fn isZero(self: Usage) bool {
+        return std.meta.eql(self, Usage{});
+    }
 };
 
 pub const FinishReason = enum {

@@ -251,16 +251,15 @@ pub const Git = struct {
         }, if (network) NETWORK_TIMEOUT_MS else LOCAL_TIMEOUT_MS) catch |err| return self.fail("git: {s}", .{@errorName(err)});
         defer self.pool.alloc.free(res.stdout);
         defer self.pool.alloc.free(res.stderr);
-        switch (res.ty) {
-            .success => return self.arena.dupe(u8, std.mem.trim(u8, res.stdout, " \t\r\n")),
+        switch (res.termination) {
+            .exited => |code| if (code == 0) return self.arena.dupe(u8, std.mem.trim(u8, res.stdout, " \t\r\n")),
             .timeout => return self.fail("git {s} timed out", .{args[0]}),
-            .failed => {
-                if (res.exit_code == null and res.signal == null) return self.fail("git failed to start; is git installed?", .{});
-                const msg = lastLine(res.stderr);
-                if (msg.len == 0) return self.fail("git {s} failed", .{args[0]});
-                return self.fail("git {s}: {s}", .{ args[0], msg });
-            },
+            .failed => return self.fail("git failed to start; is git installed?", .{}),
+            .signaled => {},
         }
+        const msg = lastLine(res.stderr);
+        if (msg.len == 0) return self.fail("git {s} failed", .{args[0]});
+        return self.fail("git {s}: {s}", .{ args[0], msg });
     }
 
     fn ok(self: *Git, dir: []const u8, args: []const []const u8) ?[]const u8 {

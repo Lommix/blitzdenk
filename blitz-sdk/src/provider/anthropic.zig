@@ -616,7 +616,7 @@ fn parseUsage(root: std.json.Value) types.Usage {
     if (u.object.get("cache_creation_input_tokens")) |v| {
         if (v == .integer) usage.cache_write_tokens = @intCast(v.integer);
     }
-    usage.total_tokens = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens + usage.output_tokens;
+    usage.total_tokens = usage.contextTokens() + usage.output_tokens;
     return usage;
 }
 

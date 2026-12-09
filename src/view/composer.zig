@@ -182,7 +182,7 @@ fn renderInputContent(app: *App, arena: std.mem.Allocator, area: r.tui.Rect, buf
         .prompt_style = .{ .fg = app.theme.muted },
         .text = fieldTextStyle(app),
     }, buf);
-    if (app.screenshot_buf != null) {
+    if (app.screenshot != null) {
         buf.setString(area.x, area.y, r.tui.icon.eye, .{ .fg = app.theme.ok });
     }
 }

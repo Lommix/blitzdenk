@@ -18,6 +18,25 @@ pub const tool_runs = @import("tool_runs.zig");
 pub const tools = @import("tools.zig");
 pub const wizard = @import("wizard.zig");
 
+pub const Scrollbar = struct {
+    dragging: bool = false,
+    grab: u16 = 0,
+    drag_max: usize = 0,
+    track: r.tui.Rect = .{},
+    max: usize = 0,
+    reserved: u16 = 0,
+};
+
+pub const FrameSnapshot = struct {
+    buffer: ?*const r.tui.Buffer = null,
+    valid: bool = false,
+    blocked: bool = false,
+    resize_gen: ?*const u64 = null,
+    resize_seen: u64 = 0,
+    tools: std.ArrayList(FrameSnapshotTool) = .empty,
+    calls: std.ArrayList(tools.GroupCall) = .empty,
+};
+
 /// Render-only state owned by the view layer.
 pub const State = struct {
     arena_timeline_render: std.heap.ArenaAllocator,
@@ -25,23 +44,12 @@ pub const State = struct {
     scroll_total: usize = 0,
     scroll_total_width: u16 = 0,
     auto_scroll: bool = true,
-    scrollbar_dragging: bool = false,
-    scrollbar_grab: u16 = 0,
-    scrollbar_drag_max: usize = 0,
-    scrollbar_track: r.tui.Rect = .{},
-    scrollbar_max: usize = 0,
-    scrollbar_reserved: u16 = 0,
+    scrollbar: Scrollbar = .{},
     /// Per timeline entry; see `timeline.EntrySlot`.
     entry_cache: std.ArrayList(?timeline.EntrySlot) = .empty,
     entry_layout: ?timeline.LayoutKey = null,
     entry_content: ?timeline.ContentKey = null,
-    frame_snapshot: ?*const r.tui.Buffer = null,
-    frame_snapshot_valid: bool = false,
-    frame_snapshot_blocked: bool = false,
-    frame_snapshot_resize_gen: ?*const u64 = null,
-    frame_snapshot_resize_seen: u64 = 0,
-    frame_snapshot_tools: std.ArrayList(FrameSnapshotTool) = .empty,
-    frame_snapshot_calls: std.ArrayList(tools.GroupCall) = .empty,
+    frame_snapshot: FrameSnapshot = .{},
     /// Flipped folds: first call ids of expanded tool runs, and keys of edit
     /// diffs toggled away from the `show_diffs` default; session allocated.
     tool_runs_expanded: std.StringHashMapUnmanaged(void) = .empty,
@@ -53,8 +61,8 @@ pub const State = struct {
     pub fn deinit(self: *State, gpa: std.mem.Allocator) void {
         self.arena_timeline_render.deinit();
         self.entry_cache.deinit(gpa);
-        self.frame_snapshot_tools.deinit(gpa);
-        self.frame_snapshot_calls.deinit(gpa);
+        self.frame_snapshot.tools.deinit(gpa);
+        self.frame_snapshot.calls.deinit(gpa);
         self.clearRunHits(gpa);
         self.tool_run_hits.deinit(gpa);
     }
@@ -70,6 +78,11 @@ pub const State = struct {
         if (self.entry_cache.items.len > idx) self.entry_cache.shrinkRetainingCapacity(idx);
     }
 
+    pub fn followLatest(self: *State) void {
+        self.auto_scroll = true;
+        self.scroll_offset = 0;
+    }
+
     pub fn invalidateRenderCache(self: *State) void {
         self.entry_cache.clearRetainingCapacity();
         self.entry_layout = null;
@@ -80,23 +93,19 @@ pub const State = struct {
 
 pub fn render(app: *App, area: r.tui.Rect, buf: *r.tui.Buffer) void {
     chrome.refreshLuaStatusBar(app);
-    if (renderFrameSnapshot(app, buf)) {
-        underlineImageTokens(buf);
-        if (app.image_viewer) |*viewer| r.image_view.render(viewer, app.theme, area, buf);
-        if (app.view.frame_snapshot_resize_gen) |gen| app.view.frame_snapshot_resize_seen = gen.*;
-        return;
+    if (!renderFrameSnapshot(app, buf)) {
+        renderCore(app, area, buf);
+        chrome.drawLuaCanvases(app, buf);
+        composer.renderCompletionPopup(app, app.arena_frame.allocator(), app.view.composer_area, app.view.composer_progress_h, buf);
     }
-    renderCore(app, area, buf);
-    chrome.drawLuaCanvases(app, buf);
-    composer.renderCompletionPopup(app, app.arena_frame.allocator(), app.view.composer_area, app.view.composer_progress_h, buf);
     underlineImageTokens(buf);
-    if (app.image_viewer) |*viewer| r.image_view.render(viewer, app.theme, area, buf);
-    if (app.view.frame_snapshot_resize_gen) |gen| app.view.frame_snapshot_resize_seen = gen.*;
+    if (app.image_view.viewer) |*viewer| r.image_view.render(viewer, app.theme, area, buf);
+    if (app.view.frame_snapshot.resize_gen) |gen| app.view.frame_snapshot.resize_seen = gen.*;
 }
 
 fn renderFrameSnapshot(app: *App, buf: *r.tui.Buffer) bool {
     if (!frameSnapshotUsable(app, buf)) return false;
-    const snap = app.view.frame_snapshot.?;
+    const snap = app.view.frame_snapshot.buffer.?;
 
     @memcpy(buf.cells, snap.cells);
 
@@ -116,23 +125,23 @@ fn renderFrameSnapshot(app: *App, buf: *r.tui.Buffer) bool {
 
 fn frameSnapshotUsable(app: *App, buf: *const r.tui.Buffer) bool {
     if (app.timeline.items.len == 0) return false;
-    if (app.dirty or !app.view.frame_snapshot_valid or app.view.frame_snapshot_blocked) return false;
-    const snap = app.view.frame_snapshot orelse return false;
+    if (app.dirty or !app.view.frame_snapshot.valid or app.view.frame_snapshot.blocked) return false;
+    const snap = app.view.frame_snapshot.buffer orelse return false;
     if (snap.rect.width != buf.rect.width or snap.rect.height != buf.rect.height) return false;
-    if (app.view.frame_snapshot_resize_gen) |gen| {
-        if (gen.* != app.view.frame_snapshot_resize_seen) return false;
+    if (app.view.frame_snapshot.resize_gen) |gen| {
+        if (gen.* != app.view.frame_snapshot.resize_seen) return false;
     }
     if (app.notifications.hasVisible()) return false;
-    if (app.inline_placements.items.len > 0 and app.view.frame_snapshot_tools.items.len > 0) return false;
-    const now_ns: i128 = @intCast(std.Io.Clock.Timestamp.now(app.io, .awake).raw.nanoseconds);
+    if (app.inline_placements.items.len > 0 and app.view.frame_snapshot.tools.items.len > 0) return false;
+    const now_ns = r.util.nowNs(app.io, .awake);
     return !app.lua_vm.errorAlive(now_ns);
 }
 
 fn repaintFrameSnapshotTools(app: *App, alloc: std.mem.Allocator, buf: *r.tui.Buffer) void {
-    const calls = app.view.frame_snapshot_calls.items;
-    for (app.view.frame_snapshot_tools.items) |tool| {
+    const calls = app.view.frame_snapshot.calls.items;
+    for (app.view.frame_snapshot.tools.items) |tool| {
         const item = tools.buildToolGroupParagraph(app, alloc, calls[tool.calls_start..][0..tool.calls_len], tool.inner_w) catch {
-            app.view.frame_snapshot_valid = false;
+            app.view.frame_snapshot.valid = false;
             continue;
         };
         var p = item.p;
@@ -143,12 +152,12 @@ fn repaintFrameSnapshotTools(app: *App, alloc: std.mem.Allocator, buf: *r.tui.Bu
 }
 
 pub fn recordFrameSnapshotTool(app: *App, calls: []const tools.GroupCall, p: r.tui.Paragraph, rect: r.tui.Rect, inner_w: u16) void {
-    const start = app.view.frame_snapshot_calls.items.len;
-    app.view.frame_snapshot_calls.appendSlice(app.gpa, calls) catch {
-        app.view.frame_snapshot_valid = false;
+    const start = app.view.frame_snapshot.calls.items.len;
+    app.view.frame_snapshot.calls.appendSlice(app.gpa, calls) catch {
+        app.view.frame_snapshot.valid = false;
         return;
     };
-    app.view.frame_snapshot_tools.append(app.gpa, .{
+    app.view.frame_snapshot.tools.append(app.gpa, .{
         .calls_start = start,
         .calls_len = calls.len,
         .inner_w = inner_w,
@@ -156,7 +165,7 @@ pub fn recordFrameSnapshotTool(app: *App, calls: []const tools.GroupCall, p: r.t
         .scroll_offset = p.scroll_offset,
         .rect = rect,
     }) catch {
-        app.view.frame_snapshot_valid = false;
+        app.view.frame_snapshot.valid = false;
     };
 }
 
@@ -220,7 +229,7 @@ const NativeHost = struct {
             }
             if (host.stack) |stack| {
                 content_height = stack.total -| stack.scroll_offset;
-                app.view.scrollbar_reserved = if (stack.overflow and width > timeline.scrollbar_strip_width) timeline.scrollbar_strip_width else 0;
+                app.view.scrollbar.reserved = if (stack.overflow and width > timeline.scrollbar_strip_width) timeline.scrollbar_strip_width else 0;
             }
         }
         return @intCast(@min(content_height, @as(usize, max_height)));
@@ -255,15 +264,15 @@ fn renderCore(app: *App, area: r.tui.Rect, buf: *r.tui.Buffer) void {
     }
     _ = app.arena_frame.reset(.free_all);
     const frame_alloc = app.arena_frame.allocator();
-    app.view.frame_snapshot_tools.clearRetainingCapacity();
-    app.view.frame_snapshot_calls.clearRetainingCapacity();
+    app.view.frame_snapshot.tools.clearRetainingCapacity();
+    app.view.frame_snapshot.calls.clearRetainingCapacity();
     app.inline_placements.clearRetainingCapacity();
     app.view.clearRunHits(app.gpa);
     for (app.inline_images.entries.items) |entry| entry.frame_pinned = false;
     app.inline_images.prune(app.gpa);
-    app.view.frame_snapshot_valid = true;
-    app.view.scrollbar_track = .{};
-    app.view.scrollbar_max = 0;
+    app.view.frame_snapshot.valid = true;
+    app.view.scrollbar.track = .{};
+    app.view.scrollbar.max = 0;
     app.view.composer_area = .{};
     app.view.composer_progress_h = 0;
 
@@ -273,7 +282,7 @@ fn renderCore(app: *App, area: r.tui.Rect, buf: *r.tui.Buffer) void {
         .alloc = frame_alloc,
         .progress_line = progress_line,
         .progress_h = if (progress_line != null) 1 else 0,
-        .scrollbar_reserved = app.view.scrollbar_reserved,
+        .scrollbar_reserved = app.view.scrollbar.reserved,
     };
     const frame = scene.Frame{
         .theme = &app.theme,

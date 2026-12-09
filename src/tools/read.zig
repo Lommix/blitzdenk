@@ -36,9 +36,9 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
         limit: ?u64 = null,
     };
 
-    const args = r.parseArgs(Args, ctx, call) orelse return r.errResult(call, "invalid JSON arguments: expected {\"file_path\": \"...\"}");
+    const args = r.parseArgs(Args, ctx, call) orelse return r.errResult("invalid JSON arguments: expected {\"file_path\": \"...\"}");
 
-    if (args.file_path.len == 0) return r.errResult(call, "path is empty");
+    if (args.file_path.len == 0) return r.errResult("path is empty");
 
     var buf: [r.STATUS_BUF]u8 = undefined;
     const cwd = ctx.base.cwd;
@@ -48,9 +48,9 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
         args.file_path;
 
     const resolved = std.fs.path.resolve(ctx.alloc, &.{ ctx.base.cwd, args.file_path }) catch
-        return r.errResult(call, "failed to resolve path");
+        return r.errResult("failed to resolve path");
 
-    const app: *@import("../app.zig").App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     if (visibleSkill(app, ctx.agent(), resolved)) |entry| return readSkill(ctx, call, app, entry);
 
     var status_buf: [r.STATUS_BUF]u8 = undefined;
@@ -68,36 +68,36 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
     }
     r.setToolStatus(ctx, call, w.finish()) catch {};
 
-    if (ctx.isCanceled()) return r.errResult(call, "canceled");
+    if (ctx.isCanceled()) return r.errResult("canceled");
 
     const is_url = std.mem.startsWith(u8, args.file_path, "http://") or
         std.mem.startsWith(u8, args.file_path, "https://");
     if (is_url) {
         if (!ctx.agent().flags.vision)
-            return r.errResult(call, "URL reads load images, but this model has no vision; use bash with curl to fetch the content");
-        return viewImage(ctx, call, args.file_path, true, resolved);
+            return r.errResult("URL reads load images, but this model has no vision; use bash with curl to fetch the content");
+        return viewImage(ctx, args.file_path, true, resolved);
     }
     if (sniffImageType(ctx.io, resolved)) |media_type| {
         if (!ctx.agent().flags.vision)
-            return nonVisionResult(ctx, call, media_type);
-        return viewImage(ctx, call, args.file_path, false, resolved);
+            return nonVisionResult(ctx, media_type);
+        return viewImage(ctx, args.file_path, false, resolved);
     }
 
     const start_line: u64 = if (args.offset) |o| (if (o > 0) o else 1) else 1;
     const max_lines: u64 = @min(args.limit orelse r.MAX_DISPLAY_LINES, r.MAX_DISPLAY_LINES);
     const page = switch (readSection(ctx.alloc, ctx.io, resolved, start_line, max_lines, PAGE_BYTE_BUDGET) catch |err|
-        return r.errResult(call, r.fsFailure(ctx, "failed to read", resolved, err))) {
+        return r.errResult(r.fsFailure(ctx, "failed to read", resolved, err))) {
         .page => |page| page,
-        .missing => return r.errResult(call, r.pathFailure(ctx, "file not found", args.file_path)),
-        .not_file => return r.errResult(call, r.pathFailure(ctx, "not a regular file", args.file_path)),
-        .not_readable => return r.errResult(call, r.pathFailure(ctx, "file is not readable", args.file_path)),
-        .empty => return r.okResult(call, "(empty file)"),
-        .long_line => |line| return r.okResult(call, std.fmt.allocPrint(
+        .missing => return r.errResult(r.pathFailure(ctx, "file not found", args.file_path)),
+        .not_file => return r.errResult(r.pathFailure(ctx, "not a regular file", args.file_path)),
+        .not_readable => return r.errResult(r.pathFailure(ctx, "file is not readable", args.file_path)),
+        .empty => return r.okResult("(empty file)"),
+        .long_line => |line| return r.okResult(std.fmt.allocPrint(
             ctx.alloc,
             "[Line {d} alone exceeds the {d}KB read cap. Use bash: sed -n '{d}p' '{s}' | head -c {d}]",
             .{ line, @divTrunc(r.MAX_DISPLAY_BYTES, 1024), line, resolved, PAGE_BYTE_BUDGET },
         ) catch "line exceeds the read cap; use bash with sed and head -c"),
-        .past_end => |total| return r.errResult(call, std.fmt.allocPrint(
+        .past_end => |total| return r.errResult(std.fmt.allocPrint(
             ctx.alloc,
             "offset {d} is past the end of file ({d} lines)",
             .{ start_line, total },
@@ -105,22 +105,22 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
     };
     if (looksBinary(page.text)) {
         ctx.alloc.free(page.text);
-        return r.errResult(call, "binary file (NUL byte or invalid UTF-8); use bash with xxd/strings/base64 to inspect");
+        return r.errResult("binary file (NUL byte or invalid UTF-8); use bash with xxd/strings/base64 to inspect");
     }
-    if (!page.more) return r.okResult(call, page.text);
+    if (!page.more) return r.okResult(page.text);
     defer ctx.alloc.free(page.text);
     const continued = if (page.total_lines) |total|
         std.fmt.allocPrint(ctx.alloc, "{s}\n[Showing lines {d}-{d} of {d}. Use offset={d} to continue.]", .{ page.text, page.first_line, page.last_line, total, page.last_line + 1 })
     else
         std.fmt.allocPrint(ctx.alloc, "{s}\n[Showing lines {d}-{d}; more lines follow. Use offset={d} to continue.]", .{ page.text, page.first_line, page.last_line, page.last_line + 1 });
-    return r.okResult(call, continued catch return r.errResult(call, "out of memory"));
+    return r.okResult(continued catch return r.errResult("out of memory"));
 }
 
 /// Catalog skill at `path` this agent may load; hidden skills read as plain files.
 fn visibleSkill(app: *r.r.app.App, agent: *r.r.agent.Agent, path: []const u8) ?*const r.r.skills.SkillEntry {
     const entry = app.context_factory.skills.findPath(path) orelse return null;
     if (!entry.meta.model_invocable) return null;
-    const def = app.context_factory.agentTypeAt(agent.type_idx) orelse return null;
+    const def = app.context_factory.agentDef(agent.identity.agent_type) orelse return null;
     if (!r.r.skills.visibleTo(entry, def.name, app.mainAgent() == agent, def.skills)) return null;
     return entry;
 }
@@ -132,10 +132,10 @@ fn readSkill(ctx: r.ToolContext, call: r.r.sdk.ToolCall, app: *r.r.app.App, entr
     w.styled(.{ .fg = app.theme.warn, .modifier = .{ .bold = true } }, entry.meta.name);
     r.setToolStatus(ctx, call, w.finish()) catch {};
 
-    const loaded = r.r.skills.loadSkill(ctx.io, ctx.alloc, entry) orelse return r.errResult(call, "failed to load skill");
+    const loaded = r.r.skills.loadSkill(ctx.io, ctx.alloc, entry) orelse return r.errResult("failed to load skill");
     defer ctx.alloc.free(loaded.raw);
-    const body = ctx.alloc.dupe(u8, std.mem.trim(u8, loaded.body, " \t\r\n")) catch return r.errResult(call, "out of memory");
-    return r.okResult(call, body);
+    const body = ctx.alloc.dupe(u8, std.mem.trim(u8, loaded.body, " \t\r\n")) catch return r.errResult("out of memory");
+    return r.okResult(body);
 }
 
 fn looksBinary(data: []const u8) bool {
@@ -278,13 +278,13 @@ fn sniffImageType(io: std.Io, path: []const u8) ?[]const u8 {
 
 const NON_VISION_NOTE = "[Current model does not support images. The image will be omitted from this request.]";
 
-fn nonVisionResult(ctx: r.ToolContext, call: r.r.sdk.ToolCall, media_type: ?[]const u8) r.r.sdk.ToolOutput {
+fn nonVisionResult(ctx: r.ToolContext, media_type: ?[]const u8) r.r.sdk.ToolOutput {
     const msg = if (media_type) |mt|
         std.fmt.allocPrint(ctx.alloc, "Read image file [{s}]\n" ++ NON_VISION_NOTE, .{mt}) catch
-            return r.errResult(call, "out of memory")
+            return r.errResult("out of memory")
     else
         NON_VISION_NOTE;
-    return r.okResult(call, msg);
+    return r.okResult(msg);
 }
 
 const ScaledImage = struct {
@@ -293,15 +293,15 @@ const ScaledImage = struct {
     height: u32,
 };
 
-fn viewImage(ctx: r.ToolContext, call: r.r.sdk.ToolCall, file_path: []const u8, is_url: bool, resolved: []const u8) r.r.sdk.ToolOutput {
+fn viewImage(ctx: r.ToolContext, file_path: []const u8, is_url: bool, resolved: []const u8) r.r.sdk.ToolOutput {
     const raw = if (is_url)
-        loadUrlImage(ctx, file_path) catch |err| return r.errResult(call, imageLoadError(err, true))
+        loadUrlImage(ctx, file_path) catch |err| return r.errResult(imageLoadError(err, true))
     else
-        loadLocalImage(ctx, resolved) catch |err| return r.errResult(call, imageLoadError(err, false));
+        loadLocalImage(ctx, resolved) catch |err| return r.errResult(imageLoadError(err, false));
     defer ctx.base.exec_pool.alloc.free(raw);
 
     const source_media_type = detectImageMediaType(raw) orelse
-        return r.errResult(call, "unsupported image format; expected PNG, JPEG, GIF, or WebP");
+        return r.errResult("unsupported image format; expected PNG, JPEG, GIF, or WebP");
     var output_media_type = source_media_type;
     const source_size = r.r.image.dimensions(raw);
 
@@ -311,7 +311,7 @@ fn viewImage(ctx: r.ToolContext, call: r.r.sdk.ToolCall, file_path: []const u8, 
     defer if (scaled) |value| ctx.alloc.free(value.bytes);
 
     if (source_size) |size| {
-        const app: *r.r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+        const app = ctx.app();
         const max = app.readImageMax();
         if (exceedsReadImageMax(size, max)) {
             if (scaleImageToPng(ctx, raw, size, max)) |value| {
@@ -325,7 +325,7 @@ fn viewImage(ctx: r.ToolContext, call: r.r.sdk.ToolCall, file_path: []const u8, 
     }
 
     const encoded_len = std.base64.standard.Encoder.calcSize(encoded_raw.len);
-    const encoded = ctx.alloc.alloc(u8, encoded_len) catch return r.errResult(call, "out of memory");
+    const encoded = ctx.alloc.alloc(u8, encoded_len) catch return r.errResult("out of memory");
     defer ctx.alloc.free(encoded);
     _ = std.base64.standard.Encoder.encode(encoded, encoded_raw);
 
@@ -334,16 +334,16 @@ fn viewImage(ctx: r.ToolContext, call: r.r.sdk.ToolCall, file_path: []const u8, 
             ctx.alloc,
             "Read image file [image/png] ({s} {d}x{d} scaled to {d}x{d})",
             .{ source_media_type, source_size.?.width, source_size.?.height, value.width, value.height },
-        ) catch return r.errResult(call, "out of memory")
+        ) catch return r.errResult("out of memory")
     else if (scale_error) |err|
         std.fmt.allocPrint(ctx.alloc, "Read image file [{s}] (not scaled: {s})", .{ source_media_type, imageScaleError(err) }) catch
-            return r.errResult(call, "out of memory")
+            return r.errResult("out of memory")
     else
         std.fmt.allocPrint(ctx.alloc, "Read image file [{s}]", .{source_media_type}) catch
-            return r.errResult(call, "out of memory");
+            return r.errResult("out of memory");
 
     return .{ .content = note, .image = .{
-        .url = std.fmt.allocPrint(ctx.alloc, "data:{s};base64,{s}", .{ output_media_type, encoded }) catch return r.errResult(call, "out of memory"),
+        .url = std.fmt.allocPrint(ctx.alloc, "data:{s};base64,{s}", .{ output_media_type, encoded }) catch return r.errResult("out of memory"),
         .media_type = output_media_type,
     } };
 }
@@ -424,13 +424,13 @@ fn loadUrlImage(ctx: r.ToolContext, url: []const u8) ImageLoadError![]const u8 {
         url,
     }, .max_output = MAX_IMAGE_BYTES }, 30_000) catch return error.DownloadFailed;
     defer ctx.base.exec_pool.alloc.free(result.stderr);
-    if (result.ty == .timeout) {
+    if (result.termination == .timeout) {
         ctx.base.exec_pool.alloc.free(result.stdout);
         return error.DownloadTimedOut;
     }
-    if (result.ty != .success) {
+    if (!result.termination.succeeded()) {
         ctx.base.exec_pool.alloc.free(result.stdout);
-        if (result.exit_code == 63) return error.ImageTooLarge;
+        if (result.termination.exitCode() == 63) return error.ImageTooLarge;
         return error.DownloadFailed;
     }
     if (result.stdout.len == 0) {

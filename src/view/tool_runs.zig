@@ -236,8 +236,7 @@ test "sequential bash and read calls collapse to the newest three and expand on 
     app.frame_count = 0;
     app.kitty_graphics = false;
     app.dirty = false;
-    app.view.auto_scroll = true;
-    app.view.scroll_offset = 0;
+    app.view.followLatest();
     app.tool_status_entries = .{};
     app.view.tool_runs_expanded = .empty;
     app.view.tool_run_hits = .empty;

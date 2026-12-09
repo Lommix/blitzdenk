@@ -97,7 +97,7 @@ pub const LsTool = r.Tool{
 };
 
 fn statusSearch(ctx: r.ToolContext, call: r.ToolCall, label: []const u8, pattern: []const u8, path: []const u8) void {
-    const app: *r.r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     var sgr_buf: [r.STATUS_BUF]u8 = undefined;
     var w = r.tui.AnsiWriter.init(&sgr_buf);
 
@@ -132,17 +132,17 @@ const LsArgs = struct { file_path: []const u8 = "." };
 fn runGrep(ctx: r.ToolContext, call: r.ToolCall) r.ToolResult {
     const args = switch (parseStrict(GrepArgs, ctx.alloc, call.input)) {
         .ok => |a| a,
-        .err => |msg| return r.errResult(call, msg),
+        .err => |msg| return r.errResult(msg),
     };
 
-    if (validateCommon(args.pattern, args.file_path)) |msg| return r.errResult(call, msg);
-    if (args.context > MAX_CONTEXT_LINES) return r.errResult(call, "context must be between 0 and 100");
+    if (validateCommon(args.pattern, args.file_path)) |msg| return r.errResult(msg);
+    if (args.context > MAX_CONTEXT_LINES) return r.errResult("context must be between 0 and 100");
 
     statusSearch(ctx, call, "grep ", args.pattern, args.file_path);
 
     const argv = grepArgv(ctx.alloc, ctx.base.cwd, args) catch |err| switch (err) {
-        error.EmptyGlob => return r.errResult(call, "glob must not be empty"),
-        else => return r.errResult(call, "failed to build grep command"),
+        error.EmptyGlob => return r.errResult("glob must not be empty"),
+        else => return r.errResult("failed to build grep command"),
     };
 
     return runSearch(ctx, call, argv, .{
@@ -176,14 +176,14 @@ fn grepArgv(alloc: std.mem.Allocator, cwd: []const u8, args: GrepArgs) ![]const 
 fn runFind(ctx: r.ToolContext, call: r.ToolCall) r.ToolResult {
     const args = switch (parseStrict(FindArgs, ctx.alloc, call.input)) {
         .ok => |a| a,
-        .err => |msg| return r.errResult(call, msg),
+        .err => |msg| return r.errResult(msg),
     };
 
-    if (validateCommon(args.pattern, args.file_path)) |msg| return r.errResult(call, msg);
+    if (validateCommon(args.pattern, args.file_path)) |msg| return r.errResult(msg);
 
     statusSearch(ctx, call, "find ", args.pattern, args.file_path);
 
-    const argv = findArgv(ctx.alloc, args) catch return r.errResult(call, "failed to build find command");
+    const argv = findArgv(ctx.alloc, args) catch return r.errResult("failed to build find command");
     return runSearch(ctx, call, argv, .{
         .kind = "find",
         .pattern = args.pattern,
@@ -217,18 +217,18 @@ fn findArgv(alloc: std.mem.Allocator, args: FindArgs) ![]const []const u8 {
 fn runLs(ctx: r.ToolContext, call: r.ToolCall) r.ToolResult {
     const args = switch (parseStrict(LsArgs, ctx.alloc, call.input)) {
         .ok => |a| a,
-        .err => |msg| return r.errResult(call, msg),
+        .err => |msg| return r.errResult(msg),
     };
-    if (args.file_path.len == 0) return r.errResult(call, "path is empty");
+    if (args.file_path.len == 0) return r.errResult("path is empty");
 
     statusSearch(ctx, call, "ls", "", args.file_path);
 
     const resolved = std.fs.path.resolve(ctx.alloc, &.{ ctx.base.cwd, args.file_path }) catch
-        return r.errResult(call, "failed to resolve path");
+        return r.errResult("failed to resolve path");
     const listing = listDir(ctx.io, ctx.alloc, resolved) catch |err|
-        return r.errResult(call, r.fsFailure(ctx, "ls", args.file_path, err));
-    if (listing.len == 0) return r.okResult(call, "Directory is empty.");
-    return r.okResult(call, capHead(ctx, call, listing));
+        return r.errResult(r.fsFailure(ctx, "ls", args.file_path, err));
+    if (listing.len == 0) return r.okResult("Directory is empty.");
+    return r.okResult(capHead(ctx, call, listing));
 }
 
 /// Parse tool arguments and reject unknown keys, so a misspelled filter
@@ -382,26 +382,26 @@ fn runSearch(
         .cwd = ctx.base.cwd,
         .argv = argv,
         .max_output = MAX_CAPTURE_BYTES,
-        .keep_head = true,
+        .capture = .head,
     }, SEARCH_TIMEOUT_MS) catch {
         const message = std.fmt.allocPrint(ctx.alloc, "{s} failed for pattern `{s}` in `{s}`: could not spawn `{s}`", .{
             failure.kind, failure.pattern, failure.file_path, argv[0],
-        }) catch return r.errResult(call, "failed to spawn search process");
-        return r.errResult(call, message);
+        }) catch return r.errResult("failed to spawn search process");
+        return r.errResult(message);
     };
     defer ctx.base.exec_pool.alloc.free(raw.stdout);
     defer ctx.base.exec_pool.alloc.free(raw.stderr);
 
     const stderr = std.mem.trim(u8, raw.stderr, " \t\r\n");
     if (raw.stdout.len == 0) {
-        if (raw.ty == .timeout) return r.errResult(call, "search timed out after 10 seconds; narrow path or filters and retry");
-        if (failure.no_match_exit != null and raw.exit_code == failure.no_match_exit) return r.okResult(call, failure.empty_message);
-        if (raw.ty == .failed) {
-            const content = formatSearchError(ctx.alloc, failure, raw.exit_code, stderr) catch
-                return r.errResult(call, "failed to format search error");
-            return r.errResult(call, content);
+        if (raw.termination == .timeout) return r.errResult("search timed out after 10 seconds; narrow path or filters and retry");
+        if (failure.no_match_exit != null and raw.termination.exitCode() == failure.no_match_exit) return r.okResult(failure.empty_message);
+        if (!raw.termination.succeeded()) {
+            const content = formatSearchError(ctx.alloc, failure, raw.termination.exitCode(), stderr) catch
+                return r.errResult("failed to format search error");
+            return r.errResult(content);
         }
-        if (stderr.len == 0) return r.okResult(call, failure.empty_message);
+        if (stderr.len == 0) return r.okResult(failure.empty_message);
     }
 
     // A capture stopped at the cap ends mid-line; keep whole lines.
@@ -413,18 +413,18 @@ fn runSearch(
         "";
     // Copy out of the exec pool; it frees its buffers before the result commits.
     const body = (if (failure.sort) sortLines(ctx.alloc, captured) else ctx.alloc.dupe(u8, captured)) catch
-        return r.errResult(call, "failed to format search output");
+        return r.errResult("failed to format search output");
 
     const partial: []const u8 = if (raw.stdout_truncated)
         "\n[Partial: output passed the 4MB capture cap and the search stopped early; narrow the query for complete results.]"
-    else if (raw.ty == .timeout)
+    else if (raw.termination == .timeout)
         "\n[Partial: search timed out after 10 seconds; narrow the query for complete results.]"
     else
         "";
     const warning = if (stderr.len == 0) "" else std.fmt.allocPrint(ctx.alloc, "\n[Warning: some paths could not be searched:\n{s}]", .{stderrNote(ctx.alloc, stderr)}) catch "";
     const output = std.mem.concat(ctx.alloc, u8, &.{ capHead(ctx, call, body), partial, warning }) catch
-        return r.errResult(call, "failed to format search output");
-    return r.okResult(call, output);
+        return r.errResult("failed to format search output");
+    return r.okResult(output);
 }
 
 /// First lines of a search's stderr; one unreadable path per line can run long.
@@ -572,6 +572,7 @@ test "runSearch keeps matches when some paths fail and errors only without match
         .exec_pool = &pool,
         .self_id = undefined,
         .cwd = "/tmp",
+        .app = undefined,
     } };
     const call: r.ToolCall = .{ .id = "t", .name = "grep", .input = "{}" };
     const failure: SearchFailureContext = .{ .kind = "grep", .pattern = "p", .file_path = ".", .no_match_exit = 1, .empty_message = "none" };

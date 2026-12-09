@@ -91,11 +91,33 @@ pub const Padding = struct {
     left: u16 = 0,
 };
 
+pub const TextContent = struct {
+    spans: []TextSpan = &.{},
+    wrap: bool = false,
+};
+
+pub const Content = union(Kind) {
+    box,
+    text: TextContent,
+    spacer,
+    canvas: c_int,
+    native: Native,
+
+    fn init(kind: Kind) Content {
+        return switch (kind) {
+            .box => .box,
+            .text => .{ .text = .{} },
+            .spacer => .spacer,
+            .canvas => .{ .canvas = NO_REF },
+            .native => .{ .native = .timeline },
+        };
+    }
+};
+
 pub const Node = struct {
     gen: u32 = 0,
     alive: bool = false,
-    kind: Kind = .box,
-    native: Native = .timeline,
+    content: Content = .box,
     parent: ?u32 = null,
     children: std.ArrayList(u32) = .empty,
     slot_name: []const u8 = "",
@@ -124,11 +146,7 @@ pub const Node = struct {
     style: StyleRef = .{},
     pressed_style: ?StyleRef = null,
 
-    spans: []TextSpan = &.{},
-    wrap: bool = false,
-
     on_click: c_int = NO_REF,
-    draw_ref: c_int = NO_REF,
     key: ?tui.Key = null,
     disabled: bool = false,
 
@@ -150,7 +168,7 @@ pub const Node = struct {
         if (self.grow > 0) return self.grow;
         const spec = self.mainSize(dir);
         if (spec == .fill) return 1;
-        if (self.kind == .spacer and spec == .auto) return 1;
+        if (self.content == .spacer and spec == .auto) return 1;
         return 0;
     }
 
@@ -159,9 +177,17 @@ pub const Node = struct {
         return @max(min, self.reserve);
     }
 
+    fn spans(self: *const Node) []const TextSpan {
+        return if (self.content == .text) self.content.text.spans else &.{};
+    }
+
+    fn wraps(self: *const Node) bool {
+        return self.content == .text and self.content.text.wrap;
+    }
+
     fn lineCount(self: *const Node) u16 {
         var lines: u16 = 0;
-        for (self.spans, 0..) |span, index| {
+        for (self.spans(), 0..) |span, index| {
             if (index == 0 or span.starts_line) lines +|= 1;
         }
         return lines;
@@ -170,7 +196,7 @@ pub const Node = struct {
     fn widestLine(self: *const Node) u16 {
         var widest: usize = 0;
         var current: usize = 0;
-        for (self.spans, 0..) |span, index| {
+        for (self.spans(), 0..) |span, index| {
             if (index != 0 and span.starts_line) {
                 widest = @max(widest, current);
                 current = 0;
@@ -376,7 +402,7 @@ pub const Scene = struct {
     fn createNative(self: *Scene, native: Native) !Id {
         const id = try self.create(.native);
         const node = self.get(id).?;
-        node.native = native;
+        node.content = .{ .native = native };
         node.shrink = true;
         node.fixed = true;
         return id;
@@ -397,7 +423,7 @@ pub const Scene = struct {
 
     pub fn setContent(self: *Scene, new: Id) !void {
         const node = self.get(new) orelse return error.DeadNode;
-        if (node.kind != .box) return error.NotAContainer;
+        if (node.content != .box) return error.NotAContainer;
         if (node.fixed) return error.Cycle;
         if (new.eql(self.content)) return;
         if (!self.contains(new, self.timeline)) return error.MissingTimeline;
@@ -455,7 +481,7 @@ pub const Scene = struct {
         };
         const node = &self.nodes.items[index];
         const gen = node.gen +% 1;
-        node.* = .{ .gen = gen, .alive = true, .kind = kind };
+        node.* = .{ .gen = gen, .alive = true, .content = .init(kind) };
         self.live_count += 1;
         return .{ .index = index, .gen = gen };
     }
@@ -496,8 +522,11 @@ pub const Scene = struct {
     fn release(self: *Scene, index: u32) void {
         const node = &self.nodes.items[index];
         if (node.on_click != NO_REF) self.released_refs.append(self.gpa, node.on_click) catch {};
-        if (node.draw_ref != NO_REF) self.released_refs.append(self.gpa, node.draw_ref) catch {};
-        self.freeSpans(node.spans);
+        switch (node.content) {
+            .canvas => |draw_ref| if (draw_ref != NO_REF) self.released_refs.append(self.gpa, draw_ref) catch {},
+            .text => |text| self.freeSpans(text.spans),
+            .box, .spacer, .native => {},
+        }
         self.gpa.free(node.title);
         self.gpa.free(node.slot_name);
         node.children.deinit(self.gpa);
@@ -526,7 +555,7 @@ pub const Scene = struct {
     pub fn attach(self: *Scene, parent_id: Id, child_id: Id, position: ?usize) !void {
         const parent = self.get(parent_id) orelse return error.DeadNode;
         _ = self.get(child_id) orelse return error.DeadNode;
-        if (parent.kind != .box) return error.NotAContainer;
+        if (parent.content != .box) return error.NotAContainer;
         if (child_id.eql(self.root)) return error.Cycle;
         if (child_id.eql(self.lua_error) and !parent_id.eql(self.root)) return error.Cycle;
 
@@ -564,12 +593,10 @@ pub const Scene = struct {
     }
 
     pub fn setSpans(self: *Scene, id: Id, spans: []TextSpan) void {
-        const node = self.get(id) orelse {
-            self.freeSpans(spans);
-            return;
-        };
-        self.freeSpans(node.spans);
-        node.spans = spans;
+        const node = self.get(id) orelse return self.freeSpans(spans);
+        if (node.content != .text) return self.freeSpans(spans);
+        self.freeSpans(node.content.text.spans);
+        node.content.text.spans = spans;
         self.touch();
     }
 
@@ -695,7 +722,7 @@ pub const Scene = struct {
     fn isVacant(self: *Scene, index: u32) bool {
         const node = &self.nodes.items[index];
         if (!node.alive or node.hidden) return true;
-        if (node.kind != .box) return false;
+        if (node.content != .box) return false;
         if (node.border or node.width == .cells or node.height == .cells) return false;
         for (node.children.items) |child| {
             if (!self.isVacant(child)) return false;
@@ -721,7 +748,7 @@ pub const Scene = struct {
         if (node.width == .cells) limit_w = @min(limit_w, node.width.cells);
         if (node.height == .cells) limit_h = @min(limit_h, node.height.cells);
 
-        var out: Extent = switch (node.kind) {
+        var out: Extent = switch (node.content) {
             .spacer, .canvas => .{},
             .native => .{ .w = limit_w, .h = self.measureNative(frame, node, limit_w, limit_h) },
             .text => measureText(frame, node, limit_w),
@@ -739,14 +766,14 @@ pub const Scene = struct {
         if (node.native_measure) |cached| {
             if (cached.width == width) return cached.height;
         }
-        const height = @min(frame.measureNative(frame.host, node.native, width, max_height), max_height);
+        const height = @min(frame.measureNative(frame.host, node.content.native, width, max_height), max_height);
         node.native_measure = .{ .width = width, .height = height };
         return height;
     }
 
     fn measureText(frame: *const Frame, node: *const Node, avail_w: u16) Extent {
         const width = @min(node.widestLine(), avail_w);
-        if (!node.wrap or width == 0) return .{ .w = width, .h = node.lineCount() };
+        if (!node.wraps() or width == 0) return .{ .w = width, .h = node.lineCount() };
         const paragraph = buildParagraph(frame, node, .{}) catch return .{ .w = width, .h = node.lineCount() };
         return .{ .w = width, .h = paragraph.totalHeight(width) };
     }
@@ -790,8 +817,8 @@ pub const Scene = struct {
         const node = &self.nodes.items[index];
         node.rect = rect;
         node.laid_out = rect.width > 0 and rect.height > 0;
-        if (node.laid_out and node.kind == .native) _ = self.measureNative(frame, node, rect.width, rect.height);
-        if (!node.laid_out or node.kind != .box or depth > MAX_DEPTH) return;
+        if (node.laid_out and node.content == .native) _ = self.measureNative(frame, node, rect.width, rect.height);
+        if (!node.laid_out or node.content != .box or depth > MAX_DEPTH) return;
 
         const inset = insets(node);
         const inner = tui.Rect{
@@ -937,7 +964,7 @@ pub const Scene = struct {
         if (style.fg.resolve(frame.theme)) |fg| context.fg = fg;
         if (node.disabled) context.fg = frame.theme.muted;
 
-        switch (node.kind) {
+        switch (node.content) {
             .box => {
                 if (own_bg != null) frame.buf.fill(rect, .{ .style = .{ .bg = context.bg } });
                 if (node.border) drawBorder(frame, node, rect, context);
@@ -951,7 +978,7 @@ pub const Scene = struct {
                 .rect = rect,
                 .bg = context.bg,
             }) catch {},
-            .native => frame.drawNative(frame.host, node.native, rect, frame.buf),
+            .native => |native| frame.drawNative(frame.host, native, rect, frame.buf),
         }
     }
 
@@ -973,9 +1000,9 @@ pub const Scene = struct {
 
     fn buildParagraph(frame: *const Frame, node: *const Node, context: Inherit) !tui.Paragraph {
         const base_fg = context.fg orelse frame.theme.text;
-        var paragraph = tui.Paragraph{ .wrap = node.wrap, .style = .{ .bg = context.bg } };
+        var paragraph = tui.Paragraph{ .wrap = node.wraps(), .style = .{ .bg = context.bg } };
         var line = tui.Line{};
-        for (node.spans, 0..) |span, index| {
+        for (node.spans(), 0..) |span, index| {
             if (index != 0 and span.starts_line) {
                 try paragraph.lines.append(frame.arena, line);
                 line = .{};
@@ -990,7 +1017,7 @@ pub const Scene = struct {
                 },
             });
         }
-        if (node.spans.len > 0) try paragraph.lines.append(frame.arena, line);
+        if (node.spans().len > 0) try paragraph.lines.append(frame.arena, line);
         return paragraph;
     }
 
@@ -998,7 +1025,7 @@ pub const Scene = struct {
         if (style.bg != .none) frame.buf.fill(rect, .{ .style = .{ .bg = context.bg } });
         const paragraph = buildParagraph(frame, node, context) catch return;
         paragraph.renderSimple(frame.arena, rect, frame.buf);
-        if (node.wrap) return;
+        if (node.wraps()) return;
         const last_col = rect.x + rect.width - 1;
         for (paragraph.lines.items, 0..) |*line, row| {
             if (row >= rect.height) break;

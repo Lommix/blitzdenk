@@ -3,6 +3,7 @@
 //! that emits only changed cells.
 
 const std = @import("std");
+const util = @import("../util.zig");
 const posix = std.posix;
 const buffer_mod = @import("buffer.zig");
 const cell_mod = @import("cell.zig");
@@ -174,13 +175,13 @@ pub const Terminal = struct {
 
         var probe_bytes: [kitty_probe_buffer_size]u8 = undefined;
         var probe_len: usize = 0;
-        const start: i128 = @intCast(std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds);
+        const start: i128 = util.nowNs(self.io, .awake);
         const timeout: i128 = if (timeout_ms > 0) @intCast(timeout_ms) else 0;
         const deadline = start + timeout * std.time.ns_per_ms;
         const stdin_fd = std.Io.File.stdin().handle;
 
         while (true) {
-            const now: i128 = @intCast(std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds);
+            const now: i128 = util.nowNs(self.io, .awake);
             if (now >= deadline) break;
             const remaining_ns = deadline - now;
             const remaining_ms_i128 = @divTrunc(remaining_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);

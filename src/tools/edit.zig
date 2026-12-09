@@ -48,12 +48,12 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
 
     const args = r.parseArgs(Args, ctx, call) orelse {
         std.log.err("ARGs ERROR: {s}", .{call.input});
-        return r.errResult(call,
+        return r.errResult(
             \\invalid JSON arguments, expected `{"file_path": "...", "old_string": "...", "new_string": "...", "replace_all": ...}`
         );
     };
 
-    const app: *@import("../app.zig").App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     var tool_buf: [r.STATUS_BUF]u8 = undefined;
     var w = r.tui.AnsiWriter.init(&tool_buf);
 
@@ -61,25 +61,25 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
     w.styledPrint(.{ .fg = app.theme.muted }, "{s}", .{args.file_path});
     r.setToolStatus(ctx, call, w.finish()) catch {};
 
-    if (args.file_path.len == 0) return r.errResult(call, "path is empty");
-    if (args.old_string.len == 0) return r.errResult(call, "old_string is empty");
+    if (args.file_path.len == 0) return r.errResult("path is empty");
+    if (args.old_string.len == 0) return r.errResult("old_string is empty");
 
     const resolved = std.fs.path.resolve(alloc, &.{ ctx.base.cwd, args.file_path }) catch
-        return r.errResult(call, "failed to resolve path");
+        return r.errResult("failed to resolve path");
 
     if (std.mem.eql(u8, args.old_string, args.new_string)) {
-        return r.errResult(call, "No changes to make: old_string and new_string are exactly the same.");
+        return r.errResult("No changes to make: old_string and new_string are exactly the same.");
     }
 
     r.file_mutex.lock(ctx.io) catch {
-        if (ctx.isCanceled()) return r.errResult(call, "canceled while waiting for the file lock");
-        return r.errResult(call, "failed to lock file");
+        if (ctx.isCanceled()) return r.errResult("canceled while waiting for the file lock");
+        return r.errResult("failed to lock file");
     };
     defer r.file_mutex.unlock(ctx.io);
 
     const file_content = switch (readForEdit(ctx, resolved, "failed to read")) {
         .text => |text| text,
-        .err => |msg| return r.errResult(call, msg),
+        .err => |msg| return r.errResult(msg),
     };
 
     const replacement = buildReplacement(alloc, file_content, args.old_string, args.new_string, args.replace_all) catch |err| switch (err) {
@@ -91,16 +91,16 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
                 \\Found multiple matches of the string to replace, but replace_all is false.
                 \\To replace only one occurrence, please provide more context to uniquely identify the instance.
             ;
-            return r.errResult(call, msg);
+            return r.errResult(msg);
         },
-        error.OutOfMemory => return r.errResult(call, "out of memory"),
+        error.OutOfMemory => return r.errResult("out of memory"),
     };
     if (replacement == null) {
         if (std.mem.indexOf(u8, file_content, args.new_string) != null) {
-            return r.errResult(call, "edit already applied: new_string is already present in the file; verify the file state instead of retrying the same edit");
+            return r.errResult("edit already applied: new_string is already present in the file; verify the file state instead of retrying the same edit");
         }
         const diag = diagnoseMismatch(alloc, file_content, args.old_string);
-        return r.errResult(call, diag);
+        return r.errResult(diag);
     }
     const new_content = replacement.?;
 
@@ -109,26 +109,26 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
         .after = new_content,
         .path = args.file_path,
     } });
-    if (r.permissionDenied(ctx, call, decision, "edit", "the edit")) |res| return res;
+    if (r.permissionDenied(ctx, decision, "edit", "the edit")) |res| return res;
 
-    if (ctx.isCanceled()) return r.errResult(call, "canceled");
+    if (ctx.isCanceled()) return r.errResult("canceled");
 
     const current = switch (readForEdit(ctx, resolved, "failed to re-read")) {
         .text => |text| text,
-        .err => |msg| return r.errResult(call, msg),
+        .err => |msg| return r.errResult(msg),
     };
     if (!std.mem.eql(u8, current, file_content)) {
-        return r.errResult(call, "file changed on disk while the edit was pending; re-read the file and retry");
+        return r.errResult("file changed on disk while the edit was pending; re-read the file and retry");
     }
 
     r.atomicWrite(ctx.io, resolved, new_content) catch |err|
-        return r.errResult(call, r.fsFailure(ctx, "failed to write", resolved, err));
+        return r.errResult(r.fsFailure(ctx, "failed to write", resolved, err));
 
     r.markConfigTouched(ctx, resolved);
 
     r.writeToolChangedStatus(ctx, call, "edit", file_content, new_content, args.file_path);
 
-    return r.okResult(call, std.fmt.allocPrint(alloc, "edit applied to {s}", .{args.file_path}) catch "edit applied successfully");
+    return r.okResult(std.fmt.allocPrint(alloc, "edit applied to {s}", .{args.file_path}) catch "edit applied successfully");
 }
 
 const EditRead = union(enum) { text: []const u8, err: []const u8 };

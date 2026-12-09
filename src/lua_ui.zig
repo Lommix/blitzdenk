@@ -318,7 +318,7 @@ fn readCallback(L: *c.lua_State, sc: *Scene, slot: *c_int) bool {
 
 fn setLabel(sc: *Scene, id: Id, text: []const u8) Failure {
     if (sc.firstChild(id)) |child| {
-        if (sc.get(child).?.kind == .text) return setPlainText(sc, child, text);
+        if (sc.get(child).?.content == .text) return setPlainText(sc, child, text);
     }
     const child = sc.create(.text) catch return "ui: too many nodes";
     if (setPlainText(sc, child, text)) |message| {
@@ -364,9 +364,15 @@ fn applyProp(L: *c.lua_State, sc: *Scene, id: Id, prop: Prop) bool {
         .underline => return applyStyleKey(L, .underline, &node.style),
         .reverse => return applyStyleKey(L, .reverse, &node.style),
         .strikethrough => return applyStyleKey(L, .strikethrough, &node.style),
-        .wrap => node.wrap = boolAt(L, -1) orelse return false,
+        .wrap => {
+            const wrap = boolAt(L, -1) orelse return false;
+            if (node.content == .text) node.content.text.wrap = wrap;
+        },
         .on_click => return readCallback(L, sc, &node.on_click),
-        .draw => return readCallback(L, sc, &node.draw_ref),
+        .draw => switch (node.content) {
+            .canvas => |*draw_ref| return readCallback(L, sc, draw_ref),
+            else => {},
+        },
         .key => {
             if (boolAt(L, -1)) |enabled| {
                 if (enabled) return false;
@@ -396,7 +402,7 @@ fn applyProp(L: *c.lua_State, sc: *Scene, id: Id, prop: Prop) bool {
 
 fn applyProps(L: *c.lua_State, sc: *Scene, id: Id, idx: c_int) Failure {
     const node = sc.get(id) orelse return null;
-    const kind = node.kind;
+    const kind: scene.Kind = node.content;
     const table = c.lua_absindex(L, idx);
     if (stringAt(L, table)) |text| {
         if (kind != .text) return "ui: only text nodes take a plain string";

@@ -251,6 +251,33 @@ pub const ToolStatusStore = struct {
     }
 };
 
+pub const McpState = struct {
+    manager: r.mcp.Manager,
+    load: ?r.mcp.LoadTask = null,
+    reload_pending: bool = false,
+    auth: ?r.oauth.Task = null,
+    auth_url_shown: bool = false,
+};
+
+pub const ImageViewState = struct {
+    viewer: ?r.image_view.Viewer = null,
+    next_id: u32 = 1000,
+    pending_delete: u32 = 0,
+};
+
+pub const LuaStatusBar = struct {
+    enabled: bool = false,
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(self: *const LuaStatusBar) ?[]const u8 {
+        if (!self.enabled or self.len == 0) return null;
+        return self.buf[0..self.len];
+    }
+};
+
+pub const Screenshot = struct { media_type: []const u8, base64: []const u8 };
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     /// app arena,
@@ -311,7 +338,7 @@ pub const App = struct {
     default_context_limit: u32 = CONTEXT_LIMIT,
     read_image_max: std.atomic.Value(u64) = .init(packReadImageMax(READ_IMAGE_MAX, READ_IMAGE_MAX)),
     last_unbound_warn: ?[]const u8 = null,
-    screenshot_buf: ?[]const u8 = null,
+    screenshot: ?Screenshot = null,
     dirty: bool = true,
     history: std.ArrayList(PromptEntry) = .empty,
     history_cursor: usize = 0,
@@ -332,24 +359,16 @@ pub const App = struct {
     /// Plugin loader state and the main VM snapshot sandbox VMs follow.
     plugins: r.plugin.Manager,
     lua_state: r.lua_state.Store = .{},
-    lua_status_bar_enabled: bool = false,
-    lua_status_bar_cache: [512]u8 = undefined,
-    lua_status_bar_cache_len: usize = 0,
+    lua_status_bar: LuaStatusBar = .{},
     scene: r.view.scene.Scene,
     lua_redraw: std.atomic.Value(bool) = .init(false),
     lua_inject_hooks_enabled: std.atomic.Value(bool) = .init(false),
-    mcp_manager: r.mcp.Manager,
-    mcp_load: ?r.mcp.LoadTask = null,
-    mcp_reload_pending: bool = false,
-    mcp_auth: ?r.oauth.Task = null,
-    mcp_auth_url_shown: bool = false,
+    mcp: McpState,
     notifications: Notifications = .{},
     event_bus: r.events.EventBus = .{},
     path_completion: PathCompletion = .{},
     journal_restoring: bool = false,
-    image_viewer: ?r.image_view.Viewer = null,
-    image_view_next_id: u32 = 1000,
-    image_view_pending_delete: u32 = 0,
+    image_view: ImageViewState = .{},
     kitty_graphics: bool = false,
     inline_images: r.inline_images.Store = .{},
     inline_placements: std.ArrayListUnmanaged(r.inline_images.Placement) = .empty,
@@ -386,7 +405,7 @@ pub const App = struct {
             .lua_vm = lua_vm,
             .scene = scene,
             .plugins = .init(gpa, io),
-            .mcp_manager = r.mcp.Manager.init(gpa, agent_factory.io),
+            .mcp = .{ .manager = r.mcp.Manager.init(gpa, agent_factory.io) },
             .permission_queue = .{
                 .value = try .initCapacity(gpa, 16),
             },
@@ -401,22 +420,22 @@ pub const App = struct {
             self.notifications.append(self.gpa, self.nowMillis(), "Image view needs a kitty graphics terminal", .{}) catch {};
             return;
         }
-        if (self.image_viewer != null) self.closeImageViewer();
-        self.image_view_next_id += 1;
-        var viewer = r.image_view.open(self.gpa, self.image_view_next_id, self.io, self.cwd, token);
+        if (self.image_view.viewer != null) self.closeImageViewer();
+        self.image_view.next_id += 1;
+        var viewer = r.image_view.open(self.gpa, self.image_view.next_id, self.io, self.cwd, token);
         if (viewer.img) |img| {
             viewer.img = r.image.scaleToFit(self.gpa, img, r.image_view.max_side, r.image_view.max_side) catch img;
         }
-        self.image_viewer = viewer;
+        self.image_view.viewer = viewer;
         self.dirty = true;
     }
 
     pub fn closeImageViewer(self: *App) void {
-        if (self.image_viewer) |*viewer| {
-            if (viewer.transmitted) self.image_view_pending_delete = viewer.id;
+        if (self.image_view.viewer) |*viewer| {
+            if (viewer.transmitted) self.image_view.pending_delete = viewer.id;
             viewer.close(self.gpa);
         }
-        self.image_viewer = null;
+        self.image_view.viewer = null;
         self.dirty = true;
     }
 
@@ -427,8 +446,8 @@ pub const App = struct {
 
     pub fn deinit(self: *App) void {
         self.jobs.killAll(self.exec_pool);
-        if (self.image_viewer) |*viewer| viewer.close(self.gpa);
-        self.image_viewer = null;
+        if (self.image_view.viewer) |*viewer| viewer.close(self.gpa);
+        self.image_view.viewer = null;
         self.inline_images.deinit(self.gpa);
         self.inline_placements.deinit(self.gpa);
         self.inline_pending_deletes.deinit(self.gpa);
@@ -439,9 +458,9 @@ pub const App = struct {
         self.event_bus.shutdown(self);
         self.event_bus.joinPending(self.io);
         if (self.update_check) |*task| task.deinit();
-        if (self.mcp_load) |*task| task.deinit();
-        if (self.mcp_auth) |*task| task.deinit();
-        self.mcp_manager.deinit();
+        if (self.mcp.load) |*task| task.deinit();
+        if (self.mcp.auth) |*task| task.deinit();
+        self.mcp.manager.deinit();
         self.lua_vm.deinit();
         self.scene.deinit();
         self.plugins.deinit();
@@ -549,8 +568,7 @@ pub const App = struct {
         defer if (answers) |a| a.deinit();
         const sel = self.active_selection orelse return;
         self.active_selection = null;
-        self.view.auto_scroll = true;
-        self.view.scroll_offset = 0;
+        self.view.followLatest();
         self.dirty = true;
         self.lua_vm.invokeSelection(self.io, sel.func_ref, sel.session.questions, answers);
         sel.destroy();
@@ -622,8 +640,7 @@ pub const App = struct {
         } else {
             self.resolveActiveSelection(null);
         }
-        self.view.auto_scroll = true;
-        self.view.scroll_offset = 0;
+        self.view.followLatest();
     }
 
     /// Highest reachable perm_select row for a non-ask permission. Asks
@@ -689,7 +706,7 @@ pub const App = struct {
             res.value_ptr.* = .{};
         }
         for (res.value_ptr.child_ids.items) |existing| {
-            if (existing.pack() == child_id.pack()) return;
+            if (existing == child_id) return;
         }
         try res.value_ptr.child_ids.append(alloc, child_id);
         g.ptr.children_gen += 1;
@@ -827,8 +844,8 @@ pub const App = struct {
         };
         self.journalClear();
         if (self.session_store) |store| store.bump();
-        if (self.mcp_load) |*task| task.deinit();
-        self.mcp_load = null;
+        if (self.mcp.load) |*task| task.deinit();
+        self.mcp.load = null;
         self.dropStreamingPreview();
         self.clearPendingDiffs();
         self.cancelPermissions(null);
@@ -838,8 +855,7 @@ pub const App = struct {
         self.frame_count = 0;
         self.session_run_ns = 0;
         self.session_run_started_ns = 0;
-        self.view.scroll_offset = 0;
-        self.view.auto_scroll = true;
+        self.view.followLatest();
         self.input_mode = .{ .text = .{} };
         self.input.clear();
         self.input_desired_col = null;
@@ -852,7 +868,7 @@ pub const App = struct {
         self.compaction_indicator_active = false;
         self.compaction_completion_seen_count = 0;
         self.registry.reset();
-        self.screenshot_buf = null;
+        self.screenshot = null;
         self.dirty = true;
         _ = self.arena_session.reset(.free_all);
         self.timeline = .empty;
@@ -928,7 +944,7 @@ pub const App = struct {
     }
 
     fn updateSessionTime(self: *App) void {
-        const now: i128 = @intCast(std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds);
+        const now = r.util.nowNs(self.io, .awake);
         if (self.running or self.jobs_running > 0) {
             if (self.session_run_started_ns == 0) self.session_run_started_ns = now;
         } else if (self.session_run_started_ns != 0) {
@@ -1003,7 +1019,7 @@ pub const App = struct {
     }
 
     pub fn sessionRunSecs(self: *const App) u32 {
-        const now: i128 = @intCast(std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds);
+        const now = r.util.nowNs(self.io, .awake);
         const live: i128 = if (self.session_run_started_ns != 0) @max(0, now - self.session_run_started_ns) else 0;
         return @intCast(@divTrunc(self.session_run_ns + live, std.time.ns_per_s));
     }
@@ -1012,28 +1028,19 @@ pub const App = struct {
         const agent = self.registry.get(agent_id) orelse return;
         const state = self.registry.state(agent_id) orelse return;
         if (state == .active) return;
-        if (agent.queued_messages.items.len > 0) {
-            try self.registry.run(agent_id, .{ .max_steps = std.math.maxInt(usize) });
-            _ = self.event_bus.emit(self, .{ .agent_started = .{ .id = agent_id, .fresh = false } });
-            return;
-        }
+        if (agent.queued_messages.items.len > 0) return self.startRun(agent_id, false);
         if (agent.reported_task_done) return;
         if (!self.registry.subtreeDone(agent_id)) return;
         agent.reported_task_done = true;
-        switch (agent.status) {
-            .complete => self.lua_vm.invokeSpawnCallback(self.io, agent_id.pack(), r.lua.AWAIT_COMPLETE),
-            .failed => self.lua_vm.invokeSpawnCallback(self.io, agent_id.pack(), r.lua.AWAIT_FAILED),
-            .canceled => self.lua_vm.invokeSpawnCallback(self.io, agent_id.pack(), r.lua.AWAIT_CANCELED),
-            else => {},
-        }
+        if (r.lua.AwaitStatus.ofAgent(agent.status)) |status| self.lua_vm.invokeSpawnCallback(self.io, agent_id.pack(), status);
         if (agent.background) {
             try self.finishBackgroundAgent(agent_id, agent);
             return;
         }
-        const is_main = if (self.main_agent_id) |id| id.pack() == agent_id.pack() else false;
+        const is_main = self.main_agent_id == agent_id;
         if (!is_main and (agent.status == .failed or agent.status == .canceled)) {
             const err = agent.last_error orelse error.ApiError;
-            self.pushSystemMessage("agent {s} failed: {s}", .{ agent.name, @errorName(err) });
+            self.pushSystemMessage("agent {s} failed: {s}", .{ agent.identity.name, @errorName(err) });
         }
     }
 
@@ -1041,16 +1048,15 @@ pub const App = struct {
     /// Used when a spawn replaces the main agent: the old conversation stays
     /// rendered, only the slot goes back to the pool.
     pub fn detachMainAgent(self: *App, id: r.AgentId) void {
-        if (self.registry.get(id) == null) return;
-        self.registry.cancel(id);
-        if (self.registry.get(id)) |agent| agent.cancelAndWait();
-        self.lua_vm.invokeSpawnCallback(self.io, id.pack(), r.lua.AWAIT_CANCELED);
+        const agent = self.registry.get(id) orelse return;
+        agent.cancelAndWait();
+        self.lua_vm.invokeSpawnCallback(self.io, id.pack(), .canceled);
         self.registry.release(id);
         if (self.main_agent_id == id) self.main_agent_id = null;
     }
 
     fn finishBackgroundAgent(self: *App, agent_id: r.AgentId, agent: *r.agent.Agent) !void {
-        const packed_id = agent.parent orelse return;
+        const packed_id = agent.identity.parent orelse return;
         const parent_id = r.AgentId.unpack(packed_id);
         const parent = self.registry.get(parent_id) orelse return;
 
@@ -1060,13 +1066,7 @@ pub const App = struct {
 
         var id_buf: [16]u8 = undefined;
         const spill_id = try std.fmt.bufPrint(&id_buf, "agent-{d}", .{agent_id.pack()});
-        const spill = if (r.tools.isOversized(content.items, r.tools.MAX_DISPLAY_BYTES, r.tools.MAX_DISPLAY_LINES))
-            r.tools.writeSpillFile(self.io, self.gpa, spill_id, content.items)
-        else
-            null;
-        defer if (spill) |path| self.gpa.free(path);
-
-        const truncated = r.tools.truncateOutputToOwnedSpill(self.gpa, content.items, r.tools.MAX_DISPLAY_BYTES, r.tools.MAX_DISPLAY_LINES, spill);
+        const truncated = r.tools.capOutput(self.io, self.gpa, spill_id, content.items);
         defer if (truncated.ptr != content.items.ptr) self.gpa.free(truncated);
 
         const notice = try std.fmt.allocPrint(self.gpa, "Agent result done:\n{s}", .{truncated});
@@ -1075,13 +1075,19 @@ pub const App = struct {
         try self.remindAndWake(parent_id, parent, notice);
     }
 
-    /// Queue `notice` as a reminder and start the agent's next turn when idle.
     fn remindAndWake(self: *App, id: r.AgentId, agent: *r.agent.Agent, notice: []const u8) !void {
         try agent.queueMessages(&.{r.sdk.UserMessage(notice)});
-        if (!agent.isBusy()) {
-            try self.registry.run(id, .{ .max_steps = std.math.maxInt(usize) });
-            _ = self.event_bus.emit(self, .{ .agent_started = .{ .id = id, .fresh = false } });
-        }
+        if (!agent.isBusy()) try self.startRun(id, false);
+    }
+
+    pub fn spawnCwd(self: *App, parent: ?r.AgentId) []const u8 {
+        const agent = self.registry.get(parent orelse return self.cwd) orelse return self.cwd;
+        return agent.identity.cwd;
+    }
+
+    pub fn startRun(self: *App, id: r.AgentId, fresh: bool) !void {
+        try self.registry.run(id, .{ .max_steps = std.math.maxInt(usize) });
+        _ = self.event_bus.emit(self, .{ .agent_started = .{ .id = id, .fresh = fresh } });
     }
 
     fn tickJobs(self: *App) !void {
@@ -1382,14 +1388,14 @@ pub const App = struct {
     }
 
     pub fn loadMcpTools(self: *App, servers: []const r.mcp.ServerConfig) void {
-        if (self.mcp_load != null) {
-            self.mcp_reload_pending = true;
+        if (self.mcp.load != null) {
+            self.mcp.reload_pending = true;
             return;
         }
-        for (self.mcp_manager.registeredTools()) |entry| self.context_factory.remove(entry.tool.def.name);
+        for (self.mcp.manager.registeredTools()) |entry| self.context_factory.remove(entry.tool.def.name);
 
-        self.mcp_load = .init(self.io, &self.mcp_manager, servers);
-        self.mcp_load.?.start();
+        self.mcp.load = .init(self.io, &self.mcp.manager, servers);
+        self.mcp.load.?.start();
     }
 
     pub fn waitForMcpTools(self: *App) !void {
@@ -1403,7 +1409,7 @@ pub const App = struct {
             self.notifications.append(self.gpa, self.nowMillis(), "MCP: unknown server {s}", .{name}) catch {};
             return;
         };
-        const store_dir = self.mcp_manager.token_dir;
+        const store_dir = self.mcp.manager.token_dir;
         if (!r.mcp.wantsOAuth(cfg) or store_dir == null) {
             self.lua_vm.vm_mu.unlock(self.io);
             self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: enabled", .{name}) catch {};
@@ -1420,25 +1426,25 @@ pub const App = struct {
             r.oauth.browser_opener,
         );
         self.lua_vm.vm_mu.unlock(self.io);
-        self.mcp_auth = task catch {
+        self.mcp.auth = task catch {
             self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: out of memory", .{name}) catch {};
             return;
         };
-        self.mcp_auth.?.start();
+        self.mcp.auth.?.start();
         self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: authorizing", .{name}) catch {};
         self.dirty = true;
     }
 
     pub fn cancelMcpAuth(self: *App) void {
-        if (self.mcp_auth) |*task| task.deinit();
-        self.mcp_auth = null;
-        self.mcp_auth_url_shown = false;
+        if (self.mcp.auth) |*task| task.deinit();
+        self.mcp.auth = null;
+        self.mcp.auth_url_shown = false;
     }
 
     fn finishMcpAuth(self: *App) void {
-        const task = if (self.mcp_auth) |*task| task else return;
-        if (!self.mcp_auth_url_shown and task.phase() == .awaiting_callback) {
-            self.mcp_auth_url_shown = true;
+        const task = if (self.mcp.auth) |*task| task else return;
+        if (!self.mcp.auth_url_shown and task.phase() == .awaiting_callback) {
+            self.mcp.auth_url_shown = true;
             if (task.opener_failed) self.pushSystemMessage("Open this URL to authorize MCP server `{s}`:\n{s}", .{ task.name(), task.auth_url });
         }
         if (!task.isFinished()) return;
@@ -1456,27 +1462,27 @@ pub const App = struct {
     }
 
     fn finishMcpLoad(self: *App, wait: bool) !void {
-        const task = if (self.mcp_load) |*task| task else return;
+        const task = if (self.mcp.load) |*task| task else return;
         if (!wait and !task.isFinished()) return;
         task.wait();
         task.deinit();
-        self.mcp_load = null;
+        self.mcp.load = null;
 
         {
             self.lua_vm.vm_mu.lockUncancelable(self.io);
             defer self.lua_vm.vm_mu.unlock(self.io);
-            for (self.mcp_manager.registeredTools()) |entry| try self.context_factory.add(entry.tool, entry.flags);
+            for (self.mcp.manager.registeredTools()) |entry| try self.context_factory.add(entry.tool, entry.flags);
             try self.refreshLiveAgentTools();
         }
         _ = self.event_bus.emit(self, .mcp_tools_reloaded);
         self.dirty = true;
-        for (self.mcp_manager.serverStatuses()) |*status| switch (status.state) {
+        for (self.mcp.manager.serverStatuses()) |*status| switch (status.state) {
             .loaded => if (status.oauth) self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: loaded", .{status.name()}) catch {},
             .auth_required => self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: auth required, run /mcp connect {s}", .{ status.name(), status.name() }) catch {},
             .failed => self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: failed: {s}", .{ status.name(), status.reason() }) catch {},
         };
-        if (self.mcp_reload_pending) {
-            self.mcp_reload_pending = false;
+        if (self.mcp.reload_pending) {
+            self.mcp.reload_pending = false;
             try self.reloadMcpTools();
         }
     }
@@ -1501,7 +1507,7 @@ pub const App = struct {
             if (agent.task != null) {
                 agent.markToolsDirty();
             } else {
-                try self.context_factory.refreshAgentTools(agent, self.toolBase(.{ .index = @intCast(index), .generation = slot.generation }));
+                try self.context_factory.refreshAgentTools(agent, self.toolBase(.{ .index = @intCast(index), .generation = slot.generation }), .idle);
             }
         }
     }
@@ -1515,9 +1521,9 @@ pub const App = struct {
             const state = slot.state.load(.acquire);
             if (state == .free or state == .reserved) continue;
             const agent = &slot.agent.?;
-            if (agent.type_idx != @backingInt(agent_type)) continue;
+            if (agent.identity.agent_type != agent_type) continue;
             agent.updateModel(config) catch |err| {
-                std.log.scoped(.app).warn("model update failed for agent `{s}`: {s}", .{ agent.name, @errorName(err) });
+                std.log.scoped(.app).warn("model update failed for agent `{s}`: {s}", .{ agent.identity.name, @errorName(err) });
             };
         }
     }
@@ -1559,7 +1565,7 @@ pub const App = struct {
         self.lua_vm.vm_mu.lockUncancelable(self.io);
         defer self.lua_vm.vm_mu.unlock(self.io);
         const id = self.registry.idForAgent(agent) orelse return error.AgentNotFound;
-        try self.context_factory.refreshAgentToolsLive(agent, self.toolBase(id));
+        try self.context_factory.refreshAgentTools(agent, self.toolBase(id), .live);
     }
 
     pub fn pushSystemMessage(self: *App, comptime fmt: []const u8, args: anytype) void {
@@ -1607,15 +1613,15 @@ pub const App = struct {
 
     pub fn mainSkillTarget(self: *const App) ?r.skills.Target {
         if (self.mainAgent()) |agent| {
-            const def = self.context_factory.agentTypeAt(agent.type_idx) orelse return null;
+            const def = self.context_factory.agentDef(agent.identity.agent_type) orelse return null;
             return .{ .name = def.name, .is_main = true, .filter = def.skills };
         }
-        const def = self.context_factory.agentTypeAt(@backingInt(r.ContextFactory.AgentType.general)) orelse return null;
+        const def = self.context_factory.agentDef(.general) orelse return null;
         return .{ .name = def.name, .is_main = true, .filter = def.skills };
     }
 
     pub fn configureAgent(self: *const App, id: r.AgentId, agent: *r.agent.Agent) !void {
-        try @constCast(self).rememberAgentMetadata(id, agent.name, agent.task_description);
+        try @constCast(self).rememberAgentMetadata(id, agent.identity.name, agent.identity.task_description);
         if (!self.journal_restoring and agent.journal == null) {
             agent.journal = self.session_store;
             agent.journal_id = id.pack();
@@ -1638,10 +1644,9 @@ pub const App = struct {
             .registry = self.registry,
             .exec_pool = self.exec_pool,
             .self_id = id,
-            .cwd = if (agent.cwd.len > 0) agent.cwd else self.cwd,
+            .cwd = if (agent.identity.cwd.len > 0) agent.identity.cwd else self.cwd,
             .permissions = .{ .ctx = @ptrCast(@constCast(self)), .request = requestPermissionOpaque },
-            .display = .{ .ctx = @ptrCast(@constCast(self)) },
-            .app = @ptrCast(@constCast(self)),
+            .app = @constCast(self),
         };
     }
 
@@ -1660,13 +1665,13 @@ pub const App = struct {
             request.agent = .{};
             return;
         };
-        const def = self.context_factory.agentTypeAt(agent.type_idx);
+        const def = self.context_factory.agentDef(agent.identity.agent_type);
         const alloc = self.sessionAlloc();
         request.agent = .{
-            .name = alloc.dupe(u8, if (def) |d| d.name else agent.name) catch "",
+            .name = alloc.dupe(u8, if (def) |d| d.name else agent.identity.name) catch "",
             .description = alloc.dupe(u8, if (def) |d| d.description else "") catch "",
-            .task = alloc.dupe(u8, agent.task_description) catch "",
-            .cwd = alloc.dupe(u8, agent.cwd) catch "",
+            .task = alloc.dupe(u8, agent.identity.task_description) catch "",
+            .cwd = alloc.dupe(u8, agent.identity.cwd) catch "",
         };
     }
 
@@ -1851,7 +1856,7 @@ pub const App = struct {
             const state = slot.state.load(.acquire);
             if (state == .free or state == .reserved) continue;
             const agent = &slot.agent.?;
-            if (agent.type_idx != @backingInt(r.ContextFactory.AgentType.general)) continue;
+            if (agent.identity.agent_type != .general) continue;
             return agent.flags.vision;
         }
         return self.context_factory.agentVision(&self.config, .general);
@@ -1944,7 +1949,7 @@ pub const App = struct {
         }
         self.history.append(allocator, .{
             .text = dupe,
-            .timestamp = std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds,
+            .timestamp = r.util.nowNs(self.io, .real),
         }) catch {
             allocator.free(dupe);
             return;
@@ -2053,7 +2058,7 @@ pub const App = struct {
         _ = self.arena_streaming_preview.reset(.free_all);
     }
 
-    fn timelineCoversText(shown: []const TimelinePart, kind: SdkPreviewPart.Kind, text: []const u8) bool {
+    fn timelineCoversText(shown: []const TimelinePart, kind: PreviewText, text: []const u8) bool {
         if (text.len == 0) return true;
         for (shown) |part| switch (part) {
             .message => |available| if (kind == .message and std.mem.indexOf(u8, available, text) != null) return true,
@@ -2090,23 +2095,27 @@ pub const App = struct {
         if (self.preview_reference == null) self.preview_reference = shown;
     }
 
-    fn appendSdkPreviewText(self: *App, alloc: std.mem.Allocator, kind: SdkPreviewPart.Kind, text: []const u8) !void {
-        if (self.sdk_preview_parts.items.len > 0) {
-            const last = &self.sdk_preview_parts.items[self.sdk_preview_parts.items.len - 1];
-            if (last.kind == kind) {
-                try last.text.appendSlice(alloc, text);
-                return;
-            }
+    fn appendSdkPreviewText(self: *App, alloc: std.mem.Allocator, kind: PreviewText, text: []const u8) !void {
+        const items = self.sdk_preview_parts.items;
+        const last: *SdkPreviewPart = if (items.len > 0 and items[items.len - 1].textKind() == kind)
+            &items[items.len - 1]
+        else blk: {
+            try self.sdk_preview_parts.append(alloc, switch (kind) {
+                .thinking => .{ .thinking = .empty },
+                .message => .{ .message = .empty },
+            });
+            break :blk &self.sdk_preview_parts.items[self.sdk_preview_parts.items.len - 1];
+        };
+        switch (last.*) {
+            .thinking, .message => |*buffer| try buffer.appendSlice(alloc, text),
+            .tool_call => unreachable,
         }
-        var part = SdkPreviewPart{ .kind = kind };
-        try part.text.appendSlice(alloc, text);
-        try self.sdk_preview_parts.append(alloc, part);
     }
 
     pub fn applyRunEvent(self: *App, agent_id: r.AgentId, event: r.agent_run.Event) !void {
         const alloc = self.sessionAlloc();
         const preview_alloc = self.arena_streaming_preview.allocator();
-        const is_main = if (self.main_agent_id) |id| id.pack() == agent_id.pack() else if (self.registry.get(agent_id)) |agent| !agent.background else false;
+        const is_main = if (self.main_agent_id) |id| id == agent_id else if (self.registry.get(agent_id)) |agent| !agent.background else false;
         switch (event) {
             .text => |text| {
                 if (!is_main) return;
@@ -2124,13 +2133,10 @@ pub const App = struct {
                 if (!is_main) return;
                 if (chunk.type != .tool_call) return;
                 self.sdk_preview_flushed = false;
-                try self.sdk_preview_parts.append(preview_alloc, .{
-                    .kind = .tool_call,
-                    .call = .{
-                        .call_id = try preview_alloc.dupe(u8, chunk.tool_call_id),
-                        .tool_name = try preview_alloc.dupe(u8, chunk.tool_name),
-                    },
-                });
+                try self.sdk_preview_parts.append(preview_alloc, .{ .tool_call = .{
+                    .call_id = try preview_alloc.dupe(u8, chunk.tool_call_id),
+                    .tool_name = try preview_alloc.dupe(u8, chunk.tool_name),
+                } });
                 try self.refreshSdkPreview(agent_id);
             },
             .tool_done => |info| {
@@ -2156,25 +2162,14 @@ pub const App = struct {
                 if (is_main) try self.flushSdkPreview();
             },
             .provider_error => |provider_error| {
-                if (provider_error.will_retry) return;
-                if (!is_main) return;
-                if (provider_error.is_retryable) {
-                    if (self.registry.get(agent_id)) |agent| {
-                        if (agent.retry_count < agent.max_retries) {
-                            self.dropStreamingPreview();
-                            return;
-                        }
-                    }
-                }
+                if (provider_error.will_retry or !is_main) return;
                 self.dropStreamingPreview();
+                if (provider_error.is_retryable) if (self.registry.get(agent_id)) |agent| if (agent.retry_count < agent.max_retries) return;
                 const body = std.mem.trim(u8, provider_error.response_body, " \t\r\n");
-                const message = if (provider_error.status_code != 0)
-                    try std.fmt.allocPrint(alloc, "Provider error (HTTP {d})\n{s}", .{ provider_error.status_code, body })
+                if (provider_error.status_code != 0)
+                    try self.appendAgentNotice("Provider error (HTTP {d})\n{s}", .{ provider_error.status_code, body })
                 else
-                    try std.fmt.allocPrint(alloc, "Provider error\n{s}", .{body});
-                const parts = try alloc.alloc(TimelinePart, 1);
-                parts[0] = .{ .plain_text = message };
-                try self.appendTimelineEntry(alloc, .{ .role = .agent, .parts = parts });
+                    try self.appendAgentNotice("Provider error\n{s}", .{body});
             },
             .complete => |result| {
                 if (!is_main or self.session_store != null) return;
@@ -2210,12 +2205,17 @@ pub const App = struct {
                 if (!is_main) return;
                 self.dropStreamingPreview();
                 if (canceled) return;
-                const parts = try alloc.alloc(TimelinePart, 1);
-                parts[0] = .{ .plain_text = try std.fmt.allocPrint(alloc, "Agent failed: {s}", .{@errorName(err)}) };
-                try self.appendTimelineEntry(alloc, .{ .role = .agent, .parts = parts });
+                try self.appendAgentNotice("Agent failed: {s}", .{@errorName(err)});
             },
         }
         self.dirty = true;
+    }
+
+    fn appendAgentNotice(self: *App, comptime fmt: []const u8, args: anytype) !void {
+        const alloc = self.sessionAlloc();
+        const parts = try alloc.alloc(TimelinePart, 1);
+        parts[0] = .{ .plain_text = try std.fmt.allocPrint(alloc, fmt, args) };
+        try self.appendTimelineEntry(alloc, .{ .role = .agent, .parts = parts });
     }
 
     fn refreshSdkPreview(self: *App, agent_id: r.AgentId) !void {
@@ -2223,21 +2223,16 @@ pub const App = struct {
         _ = self.arena_streaming_snapshot.reset(.free_all);
         const alloc = self.arena_streaming_snapshot.allocator();
         var parts: std.ArrayList(TimelinePart) = .empty;
-        for (self.sdk_preview_parts.items) |item| switch (item.kind) {
-            .thinking => {
-                const trimmed = std.mem.trim(u8, item.text.items, " \t\r\n");
+        for (self.sdk_preview_parts.items) |item| switch (item) {
+            .thinking, .message => |buffer| {
+                const trimmed = std.mem.trim(u8, buffer.items, " \t\r\n");
                 if (trimmed.len == 0) continue;
-                try parts.append(alloc, .{ .thinking = trimmed });
+                try parts.append(alloc, if (item == .thinking) .{ .thinking = trimmed } else .{ .message = trimmed });
             },
-            .message => {
-                const trimmed = std.mem.trim(u8, item.text.items, " \t\r\n");
-                if (trimmed.len == 0) continue;
-                try parts.append(alloc, .{ .message = trimmed });
-            },
-            .tool_call => try parts.append(alloc, .{ .tool_call = .{
+            .tool_call => |call| try parts.append(alloc, .{ .tool_call = .{
                 .agent_id = agent_id,
-                .call_id = item.call.call_id,
-                .tool_name = item.call.tool_name,
+                .call_id = call.call_id,
+                .tool_name = call.tool_name,
             } }),
         };
         if (parts.items.len == 0) {
@@ -2293,16 +2288,13 @@ pub const App = struct {
             const agent = self.registry.get(id).?;
             try agent.queueMessages(&.{.{ .role = .user, .content = parts }});
             self.sdk_run_rendered_steps = 0;
-            if (!agent.isBusy()) {
-                try self.registry.run(id, .{ .max_steps = std.math.maxInt(usize) });
-                _ = self.event_bus.emit(self, .{ .agent_started = .{ .id = id, .fresh = false } });
-            }
+            if (!agent.isBusy()) try self.startRun(id, false);
         } else {
             const id = self.registry.reserve(null).?;
             self.cmd_queue.append(io, .{
                 .spawn_agent = .{
                     .agent_id = id,
-                    .agent_type = @backingInt(r.ContextFactory.AgentType.general),
+                    .agent_type = .general,
                     .prompt = parts,
                     .timeline_entry = timeline_entry,
                     .cwd = self.cwd,
@@ -2468,11 +2460,20 @@ const SdkPreviewCall = struct {
     tool_name: []const u8,
 };
 
-const SdkPreviewPart = struct {
-    const Kind = enum { thinking, message, tool_call };
-    kind: Kind,
-    text: std.ArrayList(u8) = .empty,
-    call: SdkPreviewCall = .{ .call_id = "", .tool_name = "" },
+const PreviewText = enum { thinking, message };
+
+const SdkPreviewPart = union(enum) {
+    thinking: std.ArrayList(u8),
+    message: std.ArrayList(u8),
+    tool_call: SdkPreviewCall,
+
+    fn textKind(self: SdkPreviewPart) ?PreviewText {
+        return switch (self) {
+            .thinking => .thinking,
+            .message => .message,
+            .tool_call => null,
+        };
+    }
 };
 
 pub fn renderSdkParts(
@@ -2539,7 +2540,7 @@ test "finished retained agents survive reaping and take queued messages" {
         .model = "model",
         .base_url = "https://example.com/v1",
         .params = .{ .openai = .{} },
-    }, .{ .identity = .{ .type_idx = 1, .name = "child", .cwd = "/tmp" } });
+    }, .{ .identity = .{ .agent_type = @fromBackingInt(1), .name = "child", .cwd = "/tmp" } });
     try registry.run(child_id, .{ .max_steps = 0 });
     while (registry.state(child_id) == .active) {
         _ = registry.drain(child_id, 64, null, Fixture.discard);
@@ -2868,7 +2869,7 @@ test "markConfigTouched flags only paths inside the lua config dir" {
             .exec_pool = &exec_pool,
             .self_id = id,
             .cwd = "/tmp",
-            .display = .{ .ctx = &app },
+            .app = &app,
         },
     };
 
@@ -2908,8 +2909,7 @@ fn askTestApp(app: *App, registry: *r.agent_registry.Registry) void {
     app.ask_session = null;
     app.ask_session_ticket = 0;
     app.theme = .default;
-    app.view.auto_scroll = true;
-    app.view.scroll_offset = 0;
+    app.view.followLatest();
     app.dirty = false;
     app.registry = registry;
 }

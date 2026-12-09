@@ -31,8 +31,7 @@ pub const Finished = struct {
     id: u32,
     owner: AgentId,
     command: []const u8,
-    exit_code: ?u8,
-    signal: ?u32,
+    termination: exec.Termination,
     elapsed_ms: i64,
     /// Last lines of the output, formatted by `formatLines`.
     tail: []const u8,
@@ -50,7 +49,7 @@ pub const Killed = struct {
 
 pub const State = union(enum) {
     running,
-    exited: struct { exit_code: ?u8, signal: ?u32 },
+    exited: exec.Termination,
 };
 
 pub const Page = struct {
@@ -81,7 +80,7 @@ pub const Jobs = struct {
             .kill_process_group = true,
             .scrub_env = true,
             .extra_env = &.{.{ "TERM", "xterm-256color" }},
-            .background = true,
+            .capture = .terminal,
             .max_output = LOG_CAP,
         });
 
@@ -125,7 +124,7 @@ pub const Jobs = struct {
             const job = item orelse continue;
             if (job.id != id) continue;
             if (job.result) |res| return .{
-                .state = .{ .exited = .{ .exit_code = res.exit_code, .signal = res.signal } },
+                .state = .{ .exited = res.termination },
                 .text = try formatLines(alloc, res.stdout, res.dropped_lines, offset, limit),
             };
             const output = try pool.readOutput(job.handle, alloc);
@@ -226,8 +225,7 @@ pub const Jobs = struct {
                 .id = job.id,
                 .owner = job.owner,
                 .command = command,
-                .exit_code = res.exit_code,
-                .signal = res.signal,
+                .termination = res.termination,
                 .elapsed_ms = job.elapsed_ms,
                 .tail = tail,
             });
@@ -291,7 +289,7 @@ const TestCtx = struct {
     dead: ?AgentId = null,
     fn alive(self: *const TestCtx, id: AgentId) bool {
         const dead = self.dead orelse return true;
-        return dead.pack() != id.pack();
+        return dead != id;
     }
 };
 
@@ -346,7 +344,7 @@ test "job merges output, reports the exit, and stays readable" {
 
     const done = out.items[0];
     try testing.expectEqual(id, done.id);
-    try testing.expectEqual(@as(?u8, 3), done.exit_code);
+    try testing.expectEqual(@as(?u8, 3), done.termination.exitCode());
     try testing.expectEqual(@as(u32, 0), jobs.countRunning(testing.io));
     try testing.expectEqualStrings("[lines 1-2 of 2]\n     1\tout\n     2\terr\n", done.tail);
 

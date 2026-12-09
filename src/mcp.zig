@@ -247,11 +247,11 @@ pub const LoadTask = struct {
 var active_manager: ?*Manager = null;
 
 fn toolTrampoline(ctx: r.tools.ToolContext, call: r.sdk.ToolCall) r.sdk.ToolOutput {
-    const manager = active_manager orelse return errResult(call, "MCP manager not initialized");
-    const binding = manager.findBinding(call.name) orelse return errResult(call, "MCP tool binding not found");
-    if (binding.client_index >= manager.clients.items.len) return errResult(call, "MCP client missing");
+    const manager = active_manager orelse return errResult("MCP manager not initialized");
+    const binding = manager.findBinding(call.name) orelse return errResult("MCP tool binding not found");
+    if (binding.client_index >= manager.clients.items.len) return errResult("MCP client missing");
 
-    const app: *r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     var status_buf: [r.tools.STATUS_BUF]u8 = undefined;
     var w = r.tui.AnsiWriter.init(&status_buf);
     w.print("MCP {s} ", .{binding.remote_name});
@@ -264,7 +264,7 @@ fn toolTrampoline(ctx: r.tools.ToolContext, call: r.sdk.ToolCall) r.sdk.ToolOutp
             error.McpInsufficientScope => std.fmt.allocPrint(ctx.alloc, "MCP server '{s}' denied the call: insufficient scope, requires: {s}", .{ client.name, client.insufficientScope() }),
             else => std.fmt.allocPrint(ctx.alloc, "MCP tool call failed: {s}", .{@errorName(err)}),
         } catch "MCP tool call failed";
-        return errResult(call, msg);
+        return errResult(msg);
     };
 
     const fenced = switch (client.transport) {
@@ -277,9 +277,7 @@ fn toolTrampoline(ctx: r.tools.ToolContext, call: r.sdk.ToolCall) r.sdk.ToolOutp
     return .{ .content = fenced, .is_error = content.is_error, .image = content.image };
 }
 
-fn errResult(_: r.sdk.ToolCall, msg: []const u8) r.sdk.ToolOutput {
-    return .{ .content = msg, .is_error = true };
-}
+const errResult = r.tools.errResult;
 
 fn argPreview(input: []const u8) []const u8 {
     var end = @min(input.len, 255);

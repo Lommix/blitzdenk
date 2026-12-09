@@ -25,34 +25,43 @@ pub const CmdSlot = struct {
     future: std.Io.Future(std.Io.Cancelable!void) = .{ .any_future = null, .result = {} },
     stdout: std.ArrayList(u8) = .empty,
     stderr: std.ArrayList(u8) = .empty,
-    result_ty: CmdResult.ResType = .failed,
-    exit_code: ?u8 = null,
-    signal: ?u32 = null,
+    termination: Termination = .failed,
     stdout_truncated: bool = false,
     stderr_truncated: bool = false,
     cap: usize = MAX_OUTPUT,
     drained: usize = 0,
-    /// Set for `RunOpts.background` runs. The child gets a pty and `screen`
-    /// renders its output; `mu` guards the screen while the worker feeds it.
-    background: bool = false,
+    capture: Capture = .tail,
     screen: ?*vt.Screen = null,
     /// Pty master of a running background run, or -1. Guarded by `mu`.
     pty_master: c_int = -1,
-    /// Set for `RunOpts.keep_head` runs.
-    keep_head: bool = false,
     mu: std.Io.Mutex = .init,
 };
 
+pub const Capture = enum {
+    tail,
+    head,
+    terminal,
+};
+
+pub const Termination = union(enum) {
+    exited: u8,
+    signaled: u32,
+    timeout,
+    failed,
+
+    pub fn succeeded(self: Termination) bool {
+        return self == .exited and self.exited == 0;
+    }
+
+    pub fn exitCode(self: Termination) ?u8 {
+        return if (self == .exited) self.exited else null;
+    }
+};
+
 pub const CmdResult = struct {
-    pub const ResType = enum { success, failed, timeout };
     stdout: []const u8,
     stderr: []const u8,
-    ty: ResType,
-    /// Present when the child terminated normally, including non-zero exits.
-    /// Callers that assign meaning to a specific exit code must inspect this
-    /// instead of relying on the coarser `ty` field.
-    exit_code: ?u8 = null,
-    signal: ?u32 = null,
+    termination: Termination,
     stdout_truncated: bool = false,
     stderr_truncated: bool = false,
     dropped_lines: usize = 0,
@@ -140,14 +149,7 @@ pub const CmdPool = struct {
         /// Variables set on top of the inherited (or scrubbed) environment.
         extra_env: []const [2][]const u8 = &.{},
         max_output: ?usize = null,
-        /// Long-lived run on a pty: stdout and stderr merge, and a terminal
-        /// emulator renders them. Scrollback is trimmed to `max_output` at line
-        /// starts, with no drain ceiling. Read it while running with
-        /// `readOutput`.
-        background: bool = false,
-        /// Keep the first `max_output` stdout bytes instead of the last, and
-        /// stop the child once they are captured.
-        keep_head: bool = false,
+        capture: Capture = .tail,
     };
 
     pub fn runWithOpts(self: *Self, opts: RunOpts) !Handle {
@@ -160,21 +162,18 @@ pub const CmdPool = struct {
         slot.stdout = .empty;
         slot.stderr = .empty;
         slot.done.store(false, .release);
-        slot.result_ty = .failed;
-        slot.exit_code = null;
-        slot.signal = null;
+        slot.termination = .failed;
         slot.stdout_truncated = false;
         slot.stderr_truncated = false;
         slot.cap = @max(opts.max_output orelse MAX_OUTPUT, 1);
         slot.drained = 0;
-        slot.background = opts.background;
-        slot.keep_head = opts.keep_head;
+        slot.capture = opts.capture;
         errdefer {
             slot.owned.store(false, .release);
             slot.in_use.store(false, .release);
         }
 
-        slot.screen = if (opts.background) try self.createScreen(slot.cap) else null;
+        slot.screen = if (opts.capture == .terminal) try self.createScreen(slot.cap) else null;
         errdefer self.destroyScreen(slot);
 
         var final_argv: ?[]const []const u8 = try self.dupeArgv(opts.argv);
@@ -294,13 +293,11 @@ pub const CmdPool = struct {
         errdefer self.alloc.free(out);
         trimToTail(&slot.stderr, slot.cap, slot.cap, &slot.stderr_truncated);
         const err = try self.alloc.dupe(u8, slot.stderr.items);
-        const ty = if (timed_out) CmdResult.ResType.timeout else slot.result_ty;
-        const exit_code = slot.exit_code;
-        const signal = slot.signal;
+        const termination: Termination = if (timed_out) .timeout else slot.termination;
         const stdout_truncated = slot.stdout_truncated;
         const stderr_truncated = slot.stderr_truncated;
         self.release(handle);
-        return .{ .stdout = out, .stderr = err, .ty = ty, .exit_code = exit_code, .signal = signal, .stdout_truncated = stdout_truncated, .stderr_truncated = stderr_truncated, .dropped_lines = dropped_lines };
+        return .{ .stdout = out, .stderr = err, .termination = termination, .stdout_truncated = stdout_truncated, .stderr_truncated = stderr_truncated, .dropped_lines = dropped_lines };
     }
 
     // -----------------
@@ -321,8 +318,8 @@ pub const CmdPool = struct {
         };
         defer slot.done.store(true, .release);
 
-        var pty: ?Pty = if (slot.background) Pty.open(slot.screen.?.cols, slot.screen.?.rows) catch {
-            slot.result_ty = .failed;
+        var pty: ?Pty = if (slot.capture == .terminal) Pty.open(slot.screen.?.cols, slot.screen.?.rows) catch {
+            slot.termination = .failed;
             return;
         } else null;
         defer if (pty) |*p| self.closePty(slot, p);
@@ -339,9 +336,7 @@ pub const CmdPool = struct {
             .environ_map = if (env_box) |b| b else null,
             .pgid = if (kill_process_group and builtin.os.tag != .linux) 0 else null,
         }) catch {
-            slot.result_ty = .failed;
-            slot.exit_code = null;
-            slot.signal = null;
+            slot.termination = .failed;
             return;
         };
         if (pty) |*p| p.closeSlave();
@@ -353,27 +348,15 @@ pub const CmdPool = struct {
         const term = (if (pty) |*p| self.collectPty(slot, &child, p, kill_process_group) else self.collectOutput(slot, &child, kill_process_group)) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => {
-                slot.result_ty = .failed;
-                slot.exit_code = null;
-                slot.signal = null;
+                slot.termination = .failed;
                 return;
             },
         };
-        switch (term) {
-            .exited => |code| {
-                slot.exit_code = code;
-                slot.result_ty = if (code == 0) .success else .failed;
-            },
-            .signal => |sig| {
-                slot.signal = @backingInt(sig);
-                slot.exit_code = null;
-                slot.result_ty = .failed;
-            },
-            else => {
-                slot.exit_code = null;
-                slot.result_ty = .failed;
-            },
-        }
+        slot.termination = switch (term) {
+            .exited => |code| .{ .exited = code },
+            .signal => |sig| .{ .signaled = @backingInt(sig) },
+            else => .failed,
+        };
     }
 
     const CollectError = std.Io.Cancelable ||
@@ -517,7 +500,7 @@ pub const CmdPool = struct {
             };
             try self.appendBuffered(slot, stdout_reader, stderr_reader);
             const ceiling = @max(MAX_DRAIN_BYTES, slot.cap *| 2);
-            const head_full = slot.keep_head and slot.stdout_truncated;
+            const head_full = slot.capture == .head and slot.stdout_truncated;
             if (!ceiling_hit and (slot.drained > ceiling or head_full)) {
                 ceiling_hit = true;
                 self.terminateProcess(child.id.?, kill_process_group);
@@ -562,7 +545,7 @@ pub const CmdPool = struct {
         stdout_reader.toss(out.len);
         stderr_reader.toss(err.len);
 
-        if (slot.keep_head) {
+        if (slot.capture == .head) {
             const room = slot.cap -| slot.stdout.items.len;
             try slot.stdout.appendSlice(self.alloc, out[0..@min(out.len, room)]);
             if (out.len > room) slot.stdout_truncated = true;
@@ -702,7 +685,7 @@ test "scrubbing reaches spawned children" {
     }, 2000);
     defer testing.allocator.free(res.stdout);
     defer testing.allocator.free(res.stderr);
-    try testing.expectEqual(.success, res.ty);
+    try testing.expect(res.termination.succeeded());
     try testing.expectEqualStrings("PATH=/usr/bin:/bin\n", res.stdout);
 }
 
@@ -743,7 +726,7 @@ test "timeout and cancellation kill the command process group" {
             const res = try pool.killAndCollect(handle);
             defer testing.allocator.free(res.stdout);
             defer testing.allocator.free(res.stderr);
-            try testing.expectEqual(.timeout, res.ty);
+            try testing.expect(res.termination == .timeout);
         }
 
         var path_buf: [64]u8 = undefined;
@@ -855,8 +838,7 @@ test "exec shim ignores PATH setsid and preserves command exit status" {
     defer std.testing.allocator.free(result.stderr);
     try std.testing.expectEqualStrings("output", result.stdout);
     try std.testing.expectEqualStrings("diagnostic", result.stderr);
-    try std.testing.expectEqual(.failed, result.ty);
-    try std.testing.expectEqual(@as(?u8, 7), result.exit_code);
+    try std.testing.expectEqual(@as(?u8, 7), result.termination.exitCode());
 }
 
 test "exec shim kills its command when the spawning parent dies" {
@@ -943,8 +925,7 @@ test "leader exit bounds pipe draining and preserves partial output and exit sta
     const pid = try std.fmt.parseInt(std.posix.pid_t, data, 10);
     defer std.posix.kill(pid, std.posix.SIG.KILL) catch {};
     try std.testing.expect(nowMs(std.testing.io) - start < 6000);
-    try std.testing.expectEqual(.failed, result.ty);
-    try std.testing.expectEqual(@as(?u8, 7), result.exit_code);
+    try std.testing.expectEqual(@as(?u8, 7), result.termination.exitCode());
     try std.testing.expectEqualStrings("partial", result.stdout);
     try std.testing.expectEqualStrings("diagnostic", result.stderr);
     try expectProcessStopped(pid);
@@ -985,7 +966,7 @@ test "keep_head keeps the first bytes and stops the child" {
         .cwd = f.cwd,
         .argv = &.{ "/bin/sh", "-c", "yes" },
         .max_output = 16,
-        .keep_head = true,
+        .capture = .head,
     }, 10000);
     defer std.testing.allocator.free(res.stdout);
     defer std.testing.allocator.free(res.stderr);

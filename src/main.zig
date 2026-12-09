@@ -176,7 +176,7 @@ pub fn main(init: std.process.Init) !void {
     });
     defer io_state.deinit();
     const io = io_state.io();
-    r.dash.start_ns = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+    r.dash.start_ns = r.util.nowNs(io, .awake);
 
     var pos_buf: [16][:0]const u8 = undefined;
     const split = CliArgs.split(init.minimal.args, &pos_buf);
@@ -883,15 +883,15 @@ pub fn run(
         if (!app.kitty_graphics) app.kitty_graphics = term.probeKittyGraphics(100);
         term.kitty_graphics = app.kitty_graphics;
         defer term.deinit();
-        app.view.frame_snapshot = &term.previous;
-        app.view.frame_snapshot_resize_gen = &term.resize_generation;
+        app.view.frame_snapshot.buffer = &term.previous;
+        app.view.frame_snapshot.resize_gen = &term.resize_generation;
 
         var was_running = app.running;
         var error_fade_pending = false;
         var last_frame_ns: i128 = 0;
         var mouse_press: ?MousePress = null;
         main_loop: while (true) {
-            const now_ns: i128 = @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds);
+            const now_ns = r.util.nowNs(io, .awake);
             const notifications_before = app.notifications.hasVisible();
             app.notifications.tick(1.0 / 60.0);
             const error_fading = app.lua_vm.errorNeedsFrame(now_ns);
@@ -905,7 +905,7 @@ pub fn run(
             if (app.inline_images_ready.load(.acquire)) app.dirty = true;
 
             const animated = app.animationActive() or fading_now;
-            app.view.frame_snapshot_blocked = term.selectionActive();
+            app.view.frame_snapshot.blocked = term.selectionActive();
             if (app.dirty or (animated and now_ns -| last_frame_ns >= 16 * std.time.ns_per_ms)) {
                 last_frame_ns = now_ns;
                 app.cell_px = term.cellPixels();
@@ -955,12 +955,12 @@ pub fn run(
                 if (next_event != .none) app.dirty = true;
                 switch (next_event) {
                     .key => |k| {
-                        if (app.image_viewer != null) {
+                        if (app.image_view.viewer != null) {
                             if (k.mods.ctrl and k.code == .char and k.textSlice().len == 1 and k.textSlice()[0] == 'c') {
                                 app.closeImageViewer();
                                 continue;
                             }
-                            const res = r.image_view.handleKey(&app.image_viewer.?, k);
+                            const res = r.image_view.handleKey(&app.image_view.viewer.?, k);
                             if (res == .close) app.closeImageViewer();
                             continue;
                         }
@@ -993,15 +993,15 @@ pub fn run(
                                     if (app.running) {
                                         try app.cmd_queue.append(io, .cancel);
                                     } else {
-                                        app.screenshot_buf = null;
+                                        app.screenshot = null;
                                     }
                                 },
                                 .scroll_down => {
-                                    try app.cmd_queue.append(io, .{ .scroll_down = 1 });
+                                    try app.cmd_queue.append(io, .{ .scroll = .{ .down = 1 } });
                                     continue;
                                 },
                                 .scroll_up => {
-                                    try app.cmd_queue.append(io, .{ .scroll_up = 1 });
+                                    try app.cmd_queue.append(io, .{ .scroll = .{ .up = 1 } });
                                     continue;
                                 },
                                 .retry => {
@@ -1178,8 +1178,7 @@ pub fn run(
                                     if (std.heap.page_allocator.dupe(u8, pm.field.slice())) |reason| {
                                         app.resolveActivePermission(.{ .message = reason });
                                     } else |_| app.resolveActivePermission(.denied);
-                                    app.view.auto_scroll = true;
-                                    app.view.scroll_offset = 0;
+                                    app.view.followLatest();
                                 },
                                 .perm_select => |*ps| {
                                     if (app.askSession()) |s| {
@@ -1204,8 +1203,7 @@ pub fn run(
                                         },
                                         else => {},
                                     }
-                                    app.view.auto_scroll = true;
-                                    app.view.scroll_offset = 0;
+                                    app.view.followLatest();
                                 },
                                 .text => {
                                     _ = app.closeCompletion();
@@ -1256,8 +1254,8 @@ pub fn run(
                                         _ = app.event_bus.emit(&app, .{ .user_message_sent = timeline_text });
                                         try queueAgentMessage(&app, io, send_text, timeline_text);
 
-                                        try app.cmd_queue.append(io, .{ .scroll_down = 999999 });
-                                        app.screenshot_buf = null;
+                                        try app.cmd_queue.append(io, .{ .scroll = .{ .down = 999999 } });
+                                        app.screenshot = null;
                                         app.input.clear();
                                         continue;
                                     }
@@ -1266,7 +1264,7 @@ pub fn run(
 
                                     const parts = buildPromptParts(&app, send_text) catch break;
 
-                                    app.screenshot_buf = null;
+                                    app.screenshot = null;
 
                                     try app.sendPrompt(io, parts, timeline_text);
                                     app.input.clear();
@@ -1357,7 +1355,7 @@ fn wireConfigLua(app: *App, arena: std.mem.Allocator, env: *const std.process.En
         app.lua_config_dir = info.dir_path;
         app.lua_config_abs = info.abs_path;
         const state_dir: ?[]const u8 = util.stateDir(arena, env) catch null;
-        if (state_dir) |base| app.mcp_manager.token_dir = r.oauth.storeDir(arena, base) catch null;
+        if (state_dir) |base| app.mcp.manager.token_dir = r.oauth.storeDir(arena, base) catch null;
     }
 }
 
@@ -1587,7 +1585,7 @@ fn handleAppCommand(app: *App, gpa: std.mem.Allocator, cmd: AppCommand) void {
             app.input.clear();
         },
         .mcp_cancel => {
-            const active = app.mcp_auth != null;
+            const active = app.mcp.auth != null;
             app.cancelMcpAuth();
             app.notifications.append(gpa, app.nowMillis(), "{s}", .{if (active) "MCP authorization canceled" else "MCP: no authorization running"}) catch {};
             app.input.clear();
@@ -1644,11 +1642,11 @@ fn queueAgentMessage(app: *App, io: std.Io, send_text: []const u8, timeline_text
 
 fn buildPromptParts(app: *App, send_text: []const u8) ![]const r.sdk.Part {
     const alloc = app.sessionAlloc();
-    const img_data = app.screenshot_buf orelse return alloc.dupe(r.sdk.Part, &.{.{ .text = send_text }});
-    const url = try std.fmt.allocPrint(alloc, "data:image/png;base64,{s}", .{img_data});
+    const screenshot = app.screenshot orelse return alloc.dupe(r.sdk.Part, &.{.{ .text = send_text }});
+    const url = try std.fmt.allocPrint(alloc, "data:{s};base64,{s}", .{ screenshot.media_type, screenshot.base64 });
     return alloc.dupe(r.sdk.Part, &.{
         .{ .text = send_text },
-        .{ .image = .{ .url = url, .media_type = "image/png" } },
+        .{ .image = .{ .url = url, .media_type = screenshot.media_type } },
     });
 }
 
@@ -1662,7 +1660,7 @@ fn handleMouse(
     m: tui.Terminal.Mouse,
     mouse_press: *?MousePress,
 ) !void {
-    if (app.image_viewer) |*viewer| {
+    if (app.image_view.viewer) |*viewer| {
         switch (r.image_view.handleMouse(viewer, m)) {
             .consumed => {},
             .close => app.closeImageViewer(),
@@ -1677,9 +1675,9 @@ fn handleMouse(
                 app.notifications.append(gpa, app.nowMillis(), "Copied to clipboard!", .{}) catch {};
             }
             if (res.wheel < 0) {
-                try app.cmd_queue.append(io, .{ .scroll_up = @intCast(-res.wheel) });
+                try app.cmd_queue.append(io, .{ .scroll = .{ .up = @intCast(-res.wheel) } });
             } else if (res.wheel > 0) {
-                try app.cmd_queue.append(io, .{ .scroll_down = @intCast(res.wheel) });
+                try app.cmd_queue.append(io, .{ .scroll = .{ .down = @intCast(res.wheel) } });
             }
         }
         if (m.button == .left and m.action == .press) {
@@ -1749,21 +1747,21 @@ fn syncGraphics(io: std.Io, term: *tui.Terminal, app: *App) void {
             entry.transmitted = false;
             entry.placed_gen = 0;
         }
-        if (app.image_viewer) |*viewer| viewer.transmitted = false;
+        if (app.image_view.viewer) |*viewer| viewer.transmitted = false;
     }
     syncImageViewerGraphics(io, term, app);
     syncInlineGraphics(io, term, app);
 }
 
 fn syncImageViewerGraphics(io: std.Io, term: *tui.Terminal, app: *App) void {
-    if (app.image_view_pending_delete != 0) {
+    if (app.image_view.pending_delete != 0) {
         var buf: [64]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
-        tui.kitty.deleteImage(&w, app.image_view_pending_delete) catch {};
+        tui.kitty.deleteImage(&w, app.image_view.pending_delete) catch {};
         term.writeRaw(buf[0..w.end]);
-        app.image_view_pending_delete = 0;
+        app.image_view.pending_delete = 0;
     }
-    const viewer = if (app.image_viewer) |*viewer| viewer else return;
+    const viewer = if (app.image_view.viewer) |*viewer| viewer else return;
     if (viewer.img == null) return;
     viewer.cell_px = term.cellPixels();
     if (!viewer.transmitted) {
@@ -1798,7 +1796,7 @@ fn syncInlineGraphics(io: std.Io, term: *tui.Terminal, app: *App) void {
     app.inline_frame_gen += 1;
     const frame_gen = app.inline_frame_gen;
 
-    const hidden = app.image_viewer != null;
+    const hidden = app.image_view.viewer != null;
     if (!hidden) {
         for (app.inline_placements.items) |pl| {
             const entry = pl.entry;
@@ -1881,8 +1879,8 @@ test "resized graphics retransmit pixels before placing visible and previously h
         .rect = .{ .x = 2, .y = 3, .width = 1, .height = 1 },
         .src = .{ .w = 1, .h = 1 },
     });
-    app.image_viewer = null;
-    app.image_view_pending_delete = 0;
+    app.image_view.viewer = null;
+    app.image_view.pending_delete = 0;
 
     const transmit = "a=t,f=32,s=1,v=1,i=1000000";
     const place = "a=p,i=1000000,p=1";
@@ -1909,7 +1907,7 @@ test "resized graphics retransmit pixels before placing visible and previously h
     try std.testing.expect(std.mem.indexOf(u8, restored, "a=t,f=32,s=1,v=1,i=1000001") != null);
     try std.testing.expect(std.mem.indexOf(u8, restored, "a=p,i=1000001,p=1") != null);
 
-    app.image_viewer = .{
+    app.image_view.viewer = .{
         .id = 1001,
         .img = entry.img,
         .image_rect = .{ .width = 2, .height = 2 },
@@ -1920,12 +1918,12 @@ test "resized graphics retransmit pixels before placing visible and previously h
     const viewer_transmit = std.mem.indexOf(u8, viewer_bytes, "a=t,f=32,s=1,v=1,i=1001") orelse return error.TestUnexpectedResult;
     const viewer_place = std.mem.indexOf(u8, viewer_bytes, "a=p,i=1001,p=1") orelse return error.TestUnexpectedResult;
     try std.testing.expect(viewer_transmit < viewer_place);
-    try std.testing.expect(app.image_viewer.?.transmitted);
+    try std.testing.expect(app.image_view.viewer.?.transmitted);
     try std.testing.expect(!hidden.transmitted);
     const next_frame = try captureGraphics(&app, 3);
     defer gpa.free(next_frame);
     try std.testing.expect(std.mem.indexOf(u8, next_frame, "a=t") == null);
-    app.image_viewer = null;
+    app.image_view.viewer = null;
     const reopened = try captureGraphics(&app, 3);
     defer gpa.free(reopened);
     try std.testing.expect(std.mem.indexOf(u8, reopened, "a=t,f=32,s=1,v=1,i=1000001") != null);

@@ -294,8 +294,8 @@ fn anyChildLive(registry: *r.agent_registry.Registry, entry: r.app.ToolStatusEnt
 fn railChildLabel(arena: std.mem.Allocator, store: *r.app.ToolStatusStore, registry: *r.agent_registry.Registry, child_id: r.AgentId) ![]const u8 {
     const child = registry.get(child_id);
     const archived = store.getAgent(child_id);
-    const name = if (child) |agent| agent.name else if (archived) |agent| agent.name else "";
-    const task = if (child) |agent| agent.task_description else if (archived) |agent| agent.task_description else "";
+    const name = if (child) |agent| agent.identity.name else if (archived) |agent| agent.name else "";
+    const task = if (child) |agent| agent.identity.task_description else if (archived) |agent| agent.task_description else "";
     const label = if (name.len > 0) name else try std.fmt.allocPrint(arena, "agent {d}", .{child_id.pack()});
     return if (task.len > 0) try std.fmt.allocPrint(arena, "{s} -> {s}", .{ label, task }) else label;
 }

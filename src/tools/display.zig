@@ -12,88 +12,6 @@ pub const MAX_IMAGE_BASE64_BYTES = ((MAX_IMAGE_BYTES + 2) / 3) * 4;
 pub const DISPLAY_CAP_TEXT = std.fmt.comptimePrint("{d} lines or {d}KB", .{ MAX_DISPLAY_LINES, @divTrunc(MAX_DISPLAY_BYTES, 1024) });
 pub const CAP_MARKER = "[Truncated: result exceeds the display cap]";
 
-pub fn truncateOutputToOwned(
-    alloc: std.mem.Allocator,
-    output: []const u8,
-    max_bytes: usize,
-    max_lines: usize,
-) []const u8 {
-    return truncateOutputToOwnedSpill(alloc, output, max_bytes, max_lines, null);
-}
-
-/// Truncate `output` to its tail (last `max_lines` lines, last `max_bytes`
-/// bytes — whichever binds first), with an optional spill locator embedded in
-/// the notice. `spill_locator` points at a file (or null) holding the full output.
-/// The returned text fits within both caps, including the notice.
-pub fn truncateOutputToOwnedSpill(
-    alloc: std.mem.Allocator,
-    output: []const u8,
-    max_bytes: usize,
-    max_lines: usize,
-    spill_locator: ?[]const u8,
-) []const u8 {
-    const total_lines = countLines(output);
-    if (output.len <= max_bytes and total_lines <= max_lines) {
-        const sanitized = ensureValidUtf8(alloc, output);
-        if (!isOversized(sanitized, max_bytes, max_lines)) return sanitized;
-        const ret = truncateOutputToOwnedSpill(alloc, sanitized, max_bytes, max_lines, spill_locator);
-        if (ret.ptr != sanitized.ptr) alloc.free(sanitized);
-        return ret;
-    }
-    if (max_bytes == 0 or max_lines == 0) return "";
-
-    const notice_reserve = if (spill_locator) |path| path.len + 512 else 512;
-    const byte_budget = max_bytes -| notice_reserve;
-    const line_budget = max_lines -| 2;
-
-    const cut = collectLinesBack(output, byte_budget, line_budget);
-    const tail = output[cut.start..];
-    const kept = countLines(tail);
-
-    var cap_buf: [64]u8 = undefined;
-    const kb = @divTrunc(max_bytes, 1024);
-    const cap_text = if (cut.byte_bound and cut.line_bound)
-        std.fmt.bufPrint(&cap_buf, "{d}-line and {d}KB caps", .{ max_lines, kb }) catch "caps"
-    else if (cut.byte_bound)
-        std.fmt.bufPrint(&cap_buf, "{d}KB cap", .{kb}) catch "cap"
-    else
-        std.fmt.bufPrint(&cap_buf, "{d}-line cap", .{max_lines}) catch "cap";
-
-    const notice = if (spill_locator) |path|
-        std.fmt.allocPrint(
-            alloc,
-            "[Truncated: kept tail {d} of {d} lines ({s}). Full result saved at: {s} — call read with offset/limit to page through it.]",
-            .{ kept, total_lines, cap_text, path },
-        ) catch return output
-    else
-        std.fmt.allocPrint(
-            alloc,
-            "[Truncated: kept tail {d} of {d} lines ({s})]",
-            .{ kept, total_lines, cap_text },
-        ) catch return output;
-    var notice_owned = true;
-    defer if (notice_owned) alloc.free(notice);
-
-    const raw = if (tail.len == 0)
-        std.fmt.allocPrint(alloc, "{s}", .{notice}) catch return output
-    else
-        std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ tail, notice }) catch return output;
-    const sanitized = ensureValidUtf8(alloc, raw);
-    if (sanitized.ptr != raw.ptr) alloc.free(raw);
-    if (isOversized(sanitized, max_bytes, max_lines)) {
-        alloc.free(sanitized);
-        if (!isOversized(notice, max_bytes, max_lines)) {
-            notice_owned = false;
-            return notice;
-        }
-        return "";
-    }
-    return sanitized;
-}
-
-/// True when `output` would be truncated by the given caps (matches
-/// truncateOutputToOwnedSpill's entry condition). Callers gate spill-file
-/// writes on this.
 pub fn isOversized(output: []const u8, max_bytes: usize, max_lines: usize) bool {
     return output.len > max_bytes or countLines(output) > max_lines;
 }
@@ -108,10 +26,37 @@ pub fn capOutput(io: std.Io, alloc: std.mem.Allocator, tag: []const u8, output: 
     if (!isOversized(output, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) return output;
     const spill = writeSpillFile(io, alloc, tag, output);
     defer if (spill) |path| alloc.free(path);
-    const capped = truncateOutputToOwnedSpill(alloc, output, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES, spill);
-    if (!isOversized(capped, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) return capped;
-    if (capped.ptr != output.ptr) alloc.free(capped);
-    return alloc.dupe(u8, CAP_MARKER) catch output;
+    return truncateTail(alloc, output, spill) catch alloc.dupe(u8, CAP_MARKER) catch output;
+}
+
+fn truncateTail(alloc: std.mem.Allocator, output: []const u8, spill_locator: ?[]const u8) ![]const u8 {
+    const notice_reserve = 512 + if (spill_locator) |path| path.len else 0;
+    const cut = collectLinesBack(output, MAX_DISPLAY_BYTES -| notice_reserve, MAX_DISPLAY_LINES -| 2);
+    const tail = output[cut.start..];
+    const kb = @divTrunc(MAX_DISPLAY_BYTES, 1024);
+
+    var result: std.Io.Writer.Allocating = .init(alloc);
+    errdefer result.deinit();
+    const w = &result.writer;
+    if (tail.len > 0) try w.print("{f}\n\n", .{std.unicode.fmtUtf8(tail)});
+    try w.print("[Truncated: kept tail {d} of {d} lines (", .{ countLines(tail), countLines(output) });
+    if (cut.byte_bound and cut.line_bound) {
+        try w.print("{d}-line and {d}KB caps", .{ MAX_DISPLAY_LINES, kb });
+    } else if (cut.byte_bound) {
+        try w.print("{d}KB cap", .{kb});
+    } else {
+        try w.print("{d}-line cap", .{MAX_DISPLAY_LINES});
+    }
+    try w.writeByte(')');
+    if (spill_locator) |path| try w.print(". Full result saved at: {s} — call read with offset/limit to page through it.", .{path});
+    try w.writeByte(']');
+
+    const text = try result.toOwnedSlice();
+    if (isOversized(text, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) {
+        alloc.free(text);
+        return error.NoSpaceLeft;
+    }
+    return text;
 }
 
 /// Collect trailing lines from the end of `output`: the last `max_lines`
@@ -153,12 +98,6 @@ fn utf8Floor(s: []const u8, end: usize) usize {
     if (i == s.len) return i;
     while (i > 0 and (s[i] & 0xC0) == 0x80) : (i -= 1) {}
     return i;
-}
-
-/// Return `raw` if already valid UTF-8; otherwise owned lossy copy (U+FFFD).
-fn ensureValidUtf8(alloc: std.mem.Allocator, raw: []const u8) []const u8 {
-    if (std.unicode.utf8ValidateSlice(raw)) return raw;
-    return std.fmt.allocPrint(alloc, "{f}", .{std.unicode.fmtUtf8(raw)}) catch raw;
 }
 
 pub fn countLines(output: []const u8) usize {

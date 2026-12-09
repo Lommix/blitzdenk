@@ -64,7 +64,7 @@ pub const Store = struct {
 
     pub fn find(self: *Store, agent_id: r.AgentId, call_id: []const u8) ?*Entry {
         for (self.entries.items) |entry| {
-            if (entry.agent_id.pack() == agent_id.pack() and std.mem.eql(u8, entry.call_id, call_id)) {
+            if (entry.agent_id == agent_id and std.mem.eql(u8, entry.call_id, call_id)) {
                 self.touch(entry);
                 return entry;
             }

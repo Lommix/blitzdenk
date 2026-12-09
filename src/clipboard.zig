@@ -109,7 +109,7 @@ fn readMime(alloc: std.mem.Allocator, pool: *exec.CmdPool, argv: []const []const
     const res = pool.runAndWaitTimeout(.{ .argv = argv, .max_output = MAX_CLIP_IMAGE_BYTES }, 1500) catch return null;
     defer pool.alloc.free(res.stdout);
     defer pool.alloc.free(res.stderr);
-    if (res.ty == .success and !res.stdout_truncated and res.stdout.len > 0 and res.stdout.len <= MAX_CLIP_IMAGE_BYTES) {
+    if (res.termination.succeeded() and !res.stdout_truncated and res.stdout.len > 0 and res.stdout.len <= MAX_CLIP_IMAGE_BYTES) {
         return .{ .data = try alloc.dupe(u8, res.stdout), .ext = ext };
     }
     return null;
@@ -119,7 +119,7 @@ fn readMacClipboard(alloc: std.mem.Allocator, pool: *exec.CmdPool) !?ImageData {
     const io = pool.io;
     var tmp_dir = openTmpDir(io) catch return null;
     defer tmp_dir.close(io);
-    const ns = std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds;
+    const ns = util.nowNs(io, .real);
     const name = try std.fmt.allocPrint(alloc, "clip_{d}.png", .{ns});
     defer alloc.free(name);
     const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ util.TMP_DIR, name });
@@ -146,7 +146,7 @@ fn readMacClipboard(alloc: std.mem.Allocator, pool: *exec.CmdPool) !?ImageData {
     }, 2000) catch return null;
     defer pool.alloc.free(res.stdout);
     defer pool.alloc.free(res.stderr);
-    if (res.ty != .success) return null;
+    if (!res.termination.succeeded()) return null;
 
     const data = tmp_dir.readFileAlloc(io, name, alloc, .limited(MAX_CLIP_IMAGE_BYTES)) catch return null;
     if (data.len == 0) {
@@ -191,7 +191,7 @@ fn openTmpDir(io: std.Io) !std.Io.Dir {
 pub fn saveImage(io: std.Io, alloc: std.mem.Allocator, data: []const u8, ext: []const u8) ![]const u8 {
     var tmp_dir = try openTmpDir(io);
     defer tmp_dir.close(io);
-    const ns = std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds;
+    const ns = util.nowNs(io, .real);
     var random: [8]u8 = undefined;
     io.random(&random);
     const hex = std.fmt.bytesToHex(random, .lower);

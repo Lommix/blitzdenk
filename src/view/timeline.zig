@@ -11,30 +11,30 @@ const view = @import("root.zig");
 
 pub fn handleScrollbarMouse(self: *App, m: r.tui.Terminal.Mouse) bool {
     if (m.button != .left) {
-        if (self.view.scrollbar_dragging and m.action != .move) self.view.scrollbar_dragging = false;
+        if (self.view.scrollbar.dragging and m.action != .move) self.view.scrollbar.dragging = false;
         return false;
     }
-    if (self.view.scrollbar_track.height == 0) {
-        self.view.scrollbar_dragging = false;
+    if (self.view.scrollbar.track.height == 0) {
+        self.view.scrollbar.dragging = false;
         return false;
     }
-    if (!self.view.scrollbar_dragging) {
+    if (!self.view.scrollbar.dragging) {
         if (m.action != .press) return false;
-        if (!self.view.scrollbar_track.contains(m.x, m.y)) return false;
+        if (!self.view.scrollbar.track.contains(m.x, m.y)) return false;
         const offset: usize = if (self.view.auto_scroll) 0 else self.view.scroll_offset;
-        const met = scrollbarMetrics(self.view.scrollbar_max, self.view.scrollbar_track.height, offset);
-        const nob_top = self.view.scrollbar_track.y + met.nob_top;
+        const met = scrollbarMetrics(self.view.scrollbar.max, self.view.scrollbar.track.height, offset);
+        const nob_top = self.view.scrollbar.track.y + met.nob_top;
         const on_nob = m.y >= nob_top and m.y < nob_top + met.nob_h;
-        self.view.scrollbar_grab = if (on_nob) m.y - nob_top else met.nob_h / 2;
-        self.view.scrollbar_drag_max = self.view.scrollbar_max;
-        self.view.scrollbar_dragging = true;
+        self.view.scrollbar.grab = if (on_nob) m.y - nob_top else met.nob_h / 2;
+        self.view.scrollbar.drag_max = self.view.scrollbar.max;
+        self.view.scrollbar.dragging = true;
         if (!on_nob) dragScrollbarTo(self, m.y);
         return true;
     }
     switch (m.action) {
         .press => {
-            if (!self.view.scrollbar_track.contains(m.x, m.y)) {
-                self.view.scrollbar_dragging = false;
+            if (!self.view.scrollbar.track.contains(m.x, m.y)) {
+                self.view.scrollbar.dragging = false;
                 return false;
             }
             return true;
@@ -44,19 +44,19 @@ pub fn handleScrollbarMouse(self: *App, m: r.tui.Terminal.Mouse) bool {
             return true;
         },
         .release => {
-            self.view.scrollbar_dragging = false;
+            self.view.scrollbar.dragging = false;
             return true;
         },
     }
 }
 
 fn dragScrollbarTo(self: *App, pointer_y: u16) void {
-    const max_offset = self.view.scrollbar_drag_max;
+    const max_offset = self.view.scrollbar.drag_max;
     if (max_offset == 0) return;
-    const v: usize = self.view.scrollbar_track.height;
-    const nob_h: usize = scrollbarNobHeight(max_offset, self.view.scrollbar_track.height);
+    const v: usize = self.view.scrollbar.track.height;
+    const nob_h: usize = scrollbarNobHeight(max_offset, self.view.scrollbar.track.height);
     const span = @max(v -| nob_h, 1);
-    const rel_raw: isize = @as(isize, pointer_y) - @as(isize, self.view.scrollbar_track.y) - @as(isize, self.view.scrollbar_grab);
+    const rel_raw: isize = @as(isize, pointer_y) - @as(isize, self.view.scrollbar.track.y) - @as(isize, self.view.scrollbar.grab);
     const rel: usize = @intCast(@min(@max(rel_raw, 0), @as(isize, @intCast(span))));
     const offset = max_offset -| (rel * max_offset + span / 2) / span;
     self.view.scroll_offset = offset;
@@ -325,7 +325,7 @@ pub fn buildTimelineStack(app: *App, alloc: std.mem.Allocator, inner_w: u16, inn
     const max_scroll: usize = s.full_total -| inner_h;
     if (app.view.scroll_total_width != inner_w) {
         app.view.scroll_total_width = inner_w;
-    } else if (!app.view.auto_scroll and !app.view.scrollbar_dragging and s.full_total != app.view.scroll_total) {
+    } else if (!app.view.auto_scroll and !app.view.scrollbar.dragging and s.full_total != app.view.scroll_total) {
         // Keep the viewed rows still while content below them grows or
         // shrinks: streamed output, run folds, expands and collapses.
         if (s.full_total > app.view.scroll_total) {
@@ -483,7 +483,7 @@ pub fn renderTimelineScrollbar(app: *App, cs: TimelineStack, content_area: r.tui
     const viewport: usize = content_area.height;
     if (content_area.width == 0 or viewport == 0 or !cs.overflow) return;
     const live_max = cs.full_total -| viewport;
-    const max_offset: usize = if (app.view.scrollbar_dragging) app.view.scrollbar_drag_max else live_max;
+    const max_offset: usize = if (app.view.scrollbar.dragging) app.view.scrollbar.drag_max else live_max;
     const met = scrollbarMetrics(max_offset, content_area.height, cs.scroll_offset);
 
     const track_x = content_area.x + content_area.width + 1;
@@ -498,13 +498,13 @@ pub fn renderTimelineScrollbar(app: *App, cs: TimelineStack, content_area: r.tui
         buf.set(track_x, content_area.y + met.nob_top + nob_row, .{ .char = '█', .style = nob_style });
     }
 
-    app.view.scrollbar_track = .{
+    app.view.scrollbar.track = .{
         .x = content_area.x + content_area.width,
         .y = content_area.y,
         .width = scrollbar_strip_width,
         .height = content_area.height,
     };
-    app.view.scrollbar_max = live_max;
+    app.view.scrollbar.max = live_max;
 }
 
 test "hidden rows match the fully walked stack across tool seams and collapsed runs" {
@@ -579,8 +579,7 @@ test "hidden rows match the fully walked stack across tool seams and collapsed r
     for (0..2) |expanded| {
         if (expanded == 1) tool_runs.toggleRun(&app, run);
         for (0..2) |_| { // second pass reads the entry cache
-            app.view.auto_scroll = true;
-            app.view.scroll_offset = 0;
+            app.view.followLatest();
             const full = try buildTimelineStack(&app, alloc, 40, 1000);
             try std.testing.expectEqual(full.total, full.full_total);
             for ([_]u16{ 1, 3, 7, 12 }) |h| {
@@ -596,8 +595,7 @@ test "hidden rows match the fully walked stack across tool seams and collapsed r
     // From follow mode, expanding pins the rows on screen; collapsing again
     // shrinks the offset back to 0 and resumes following.
     tool_runs.toggleRun(&app, run);
-    app.view.auto_scroll = true;
-    app.view.scroll_offset = 0;
+    app.view.followLatest();
     _ = try buildTimelineStack(&app, alloc, 40, 3);
     tool_runs.toggleRun(&app, run);
     try std.testing.expect(!app.view.auto_scroll);

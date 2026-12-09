@@ -34,6 +34,10 @@ pub fn dataDir(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) ![
     return std.fmt.allocPrint(alloc, "{s}/.local/share/blitzdenk", .{home});
 }
 
+pub fn nowNs(io: std.Io, clock: std.Io.Clock) i128 {
+    return std.Io.Clock.Timestamp.now(io, clock).raw.nanoseconds;
+}
+
 pub fn nowMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms));
 }

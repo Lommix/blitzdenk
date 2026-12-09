@@ -91,6 +91,22 @@ pub const AgentType = enum(u6) {
     }
 };
 
+pub const RegisteredAgent = struct { agent_type: AgentType, def: *const AgentDef };
+
+pub const RegisteredAgents = struct {
+    factory: *const Self,
+    index: u32 = 0,
+
+    pub fn next(self: *RegisteredAgents) ?RegisteredAgent {
+        while (self.index < self.factory.agent_counter) {
+            const agent_type: AgentType = @fromBackingInt(@intCast(self.index));
+            self.index += 1;
+            if (self.factory.agentDef(agent_type)) |def| return .{ .agent_type = agent_type, .def = def };
+        }
+        return null;
+    }
+};
+
 pub const ToolFlags = struct {
     allowed_agents: AgentType.Set,
     add_to_agents: bool = false,
@@ -261,7 +277,7 @@ fn renderCapabilityCatalog(
     const res = pool.runAndWait(.{ .argv = &.{ "sh", "-c", script.items } }) catch return error.CapabilityProbeFailed;
     defer pool.alloc.free(res.stdout);
     defer pool.alloc.free(res.stderr);
-    if (res.ty != .success) return error.CapabilityProbeFailed;
+    if (!res.termination.succeeded()) return error.CapabilityProbeFailed;
 
     var out = std.Io.Writer.Allocating.init(alloc);
     try out.writer.writeAll("<env_capabilities>\n");
@@ -289,7 +305,7 @@ pub fn buildAgentApiConfig(
     cfg: *r.config.BlitzdenkCfg,
     env: *const std.process.Environ.Map,
 ) AgentConfigResult {
-    const def = self.getAgent(agent_type) orelse return .{ .diagnostic = .invalid_provider };
+    const def = self.agentDef(agent_type) orelse return .{ .diagnostic = .invalid_provider };
     if (self.sessionBindingFor(def.name)) |binding| {
         return configFromProviderModel(&binding.provider, &binding.model, binding.effort, env);
     }
@@ -332,9 +348,10 @@ pub fn startSession(self: *Self, cfg: *const r.config.BlitzdenkCfg) !void {
     errdefer arena.deinit();
     var bindings: std.ArrayList(SessionModelBinding) = .empty;
     errdefer bindings.deinit(self.alloc);
-    for (0..self.agent_counter) |i| {
-        const agent_type: AgentType = @fromBackingInt(@intCast(@as(u6, @intCast(i))));
-        const def = self.getAgent(agent_type) orelse continue;
+    var agents_it = self.registeredAgents();
+    while (agents_it.next()) |entry| {
+        const agent_type = entry.agent_type;
+        const def = entry.def;
         const model = def.model orelse continue;
         try bindings.append(self.alloc, try snapshotBinding(arena.allocator(), cfg, agent_type, def.name, model.model, model.effort));
     }
@@ -347,9 +364,10 @@ pub fn startSession(self: *Self, cfg: *const r.config.BlitzdenkCfg) !void {
 
 pub fn applySessionBindings(self: *Self, cfg: *const r.config.BlitzdenkCfg, prune_stale: bool) !void {
     if (!self.session_active) return;
-    for (0..self.agent_counter) |i| {
-        const agent_type: AgentType = @fromBackingInt(@intCast(@as(u6, @intCast(i))));
-        const def = self.getAgent(agent_type) orelse continue;
+    var agents_it = self.registeredAgents();
+    while (agents_it.next()) |entry| {
+        const agent_type = entry.agent_type;
+        const def = entry.def;
         if (def.model == null) continue;
         if (self.sessionBindingFor(def.name) != null) continue;
         try self.captureSessionBinding(cfg, agent_type);
@@ -394,7 +412,7 @@ fn snapshotBinding(
 }
 
 fn captureSessionBinding(self: *Self, cfg: *const r.config.BlitzdenkCfg, agent_type: AgentType) !void {
-    const def = self.getAgent(agent_type) orelse return;
+    const def = self.agentDef(agent_type) orelse return;
     const model = def.model orelse return;
     try self.overwriteSessionBinding(cfg, agent_type, def.name, model.model, model.effort);
 }
@@ -417,7 +435,7 @@ fn overwriteSessionBinding(
 }
 
 pub fn agentModelName(self: *const Self, cfg: *const r.config.BlitzdenkCfg, agent_type: AgentType) ?[]const u8 {
-    const def = self.getAgent(agent_type) orelse return null;
+    const def = self.agentDef(agent_type) orelse return null;
     if (self.sessionBindingFor(def.name)) |binding| return binding.model.getName();
     const ag_cfg = def.model orelse return null;
     const model = cfg.getModel(ag_cfg.model) orelse return null;
@@ -433,7 +451,7 @@ pub fn modelCost(self: *const Self, cfg: *const r.config.BlitzdenkCfg, name: []c
 }
 
 pub fn agentEffort(self: *const Self, agent_type: AgentType) ?r.config.ReasoningEffort {
-    const def = self.getAgent(agent_type) orelse return null;
+    const def = self.agentDef(agent_type) orelse return null;
     if (self.sessionBindingFor(def.name)) |binding| return binding.effort;
     const ag_cfg = def.model orelse return null;
     return ag_cfg.effort;
@@ -483,9 +501,9 @@ pub fn setAgentEffort(self: *Self, agent_type: AgentType, effort: r.config.Reaso
 }
 
 pub fn collectUnboundAgents(self: *const Self, alloc: std.mem.Allocator, out: *std.ArrayList([]const u8)) !void {
-    for (0..self.agent_counter) |i| {
-        const agent_type: AgentType = @fromBackingInt(@intCast(@as(u6, @intCast(i))));
-        const def = self.getAgent(agent_type) orelse continue;
+    var agents_it = self.registeredAgents();
+    while (agents_it.next()) |entry| {
+        const def = entry.def;
         if (def.model == null and self.sessionBindingFor(def.name) == null) try out.append(alloc, def.name);
     }
 }
@@ -558,28 +576,24 @@ pub fn addAgent(self: *Self, cfg: *const r.config.BlitzdenkCfg, def: AgentDef, t
 }
 
 pub fn findAgentType(self: *const Self, name: []const u8) ?AgentType {
-    for (0..self.agent_counter) |i| {
-        const agent_type: AgentType = @fromBackingInt(@intCast(@as(u6, @intCast(i))));
-        const def = self.getAgent(agent_type) orelse continue;
+    var agents_it = self.registeredAgents();
+    while (agents_it.next()) |entry| {
+        const agent_type = entry.agent_type;
+        const def = entry.def;
         if (std.mem.eql(u8, def.name, name)) return agent_type;
     }
     return null;
 }
 
-pub fn agentSlotCount(self: *const Self) u32 {
-    return self.agent_counter;
-}
-
-pub fn agentTypeAt(self: *const Self, index: u32) ?*const AgentDef {
-    if (index >= self.agent_counter) return null;
-    return self.getAgent(@fromBackingInt(@intCast(@as(u6, @intCast(index)))));
+pub fn registeredAgents(self: *const Self) RegisteredAgents {
+    return .{ .factory = self };
 }
 
 pub fn agentName(self: *const Self, agent_type: AgentType) []const u8 {
-    return if (self.getAgent(agent_type)) |def| def.name else "UNKNOWN";
+    return if (self.agentDef(agent_type)) |def| def.name else "UNKNOWN";
 }
 
-fn getAgent(self: *const Self, agent_type: AgentType) ?*const AgentDef {
+pub fn agentDef(self: *const Self, agent_type: AgentType) ?*const AgentDef {
     return if (self.agents.getPtrConst(agent_type).*) |*def| def else null;
 }
 
@@ -692,14 +706,14 @@ pub fn configureAgent(
     agent: *r.agent.Agent,
     base: r.tools.context.BaseContext,
 ) !void {
-    try self.refreshAgentTools(agent, base);
+    try self.refreshAgentTools(agent, base, .idle);
     const alloc = agent.state_arena.allocator();
-    const prompt = try self.build_system_prompt(alloc, @fromBackingInt(@intCast(agent.type_idx)), agent.flags.vision);
+    const prompt = try self.build_system_prompt(alloc, agent.identity.agent_type, agent.flags.vision);
     try agent.setSystemPrompt(prompt);
 }
 
 pub fn agentVision(self: *const Self, cfg: *const r.config.BlitzdenkCfg, agent_type: AgentType) bool {
-    if (self.getAgent(agent_type)) |def| {
+    if (self.agentDef(agent_type)) |def| {
         if (self.sessionBindingFor(def.name)) |binding| return binding.model.vision;
         if (def.model) |m| {
             const model = cfg.getModel(m.model) orelse return false;
@@ -709,26 +723,18 @@ pub fn agentVision(self: *const Self, cfg: *const r.config.BlitzdenkCfg, agent_t
     return false;
 }
 
-pub fn refreshAgentTools(self: *const Self, agent: *r.agent.Agent, base: r.tools.context.BaseContext) !void {
-    try self.refreshAgentToolsInternal(agent, base, false);
-}
-
-pub fn refreshAgentToolsLive(self: *const Self, agent: *r.agent.Agent, base: r.tools.context.BaseContext) !void {
-    try self.refreshAgentToolsInternal(agent, base, true);
-}
-
-fn refreshAgentToolsInternal(self: *const Self, agent: *r.agent.Agent, base: r.tools.context.BaseContext, live: bool) !void {
+pub fn refreshAgentTools(self: *const Self, agent: *r.agent.Agent, base: r.tools.context.BaseContext, mode: r.tools.context.InstallMode) !void {
     var definitions: [MAX_AGENT_TOOLS]r.tools.Tool = undefined;
     var count: usize = 0;
     const vision = agent.flags.vision;
-    var it = self.iter(@fromBackingInt(@intCast(agent.type_idx)));
+    var it = self.iter(agent.identity.agent_type);
     it.started_mcps = agent.started_mcps.items;
     while (it.next()) |tool| {
         if (tool.def.requires_vision and !vision) continue;
         definitions[count] = tool;
         count += 1;
     }
-    if (live) try r.tools.context.installLive(agent, base, definitions[0..count]) else try r.tools.context.install(agent, base, definitions[0..count]);
+    try r.tools.context.install(agent, base, definitions[0..count], mode);
 }
 
 /// Matches the pool id first, then the exposed name. First entry wins.
@@ -778,7 +784,7 @@ const ToolIter = struct {
     seen_len: u8 = 0,
 
     pub fn next(self: *ToolIter) ?r.tools.Tool {
-        const def = self.factory.getAgent(self.agent_type) orelse return null;
+        const def = self.factory.agentDef(self.agent_type) orelse return null;
         const tools = &def.tools;
         if (!self.listed_tools_done) {
             while (self.i < tools.len) {
@@ -875,14 +881,14 @@ pub fn setAgentTools(self: *Self, agent_type: AgentType, names: []const []const 
 pub fn setAgentSubagents(self: *Self, agent_type: AgentType, subagents: []const AgentType) !void {
     var set: AgentType.Set = .empty;
     for (subagents) |subagent| {
-        if (self.getAgent(subagent) == null) return error.UnknownAgent;
+        if (self.agentDef(subagent) == null) return error.UnknownAgent;
         set.insert(subagent);
     }
     (self.getAgentMut(agent_type) orelse return error.UnknownAgent).subagents = set;
 }
 
 pub fn agentSubagents(self: *const Self, agent_type: AgentType) AgentType.Set {
-    return if (self.getAgent(agent_type)) |def| def.subagents else .empty;
+    return if (self.agentDef(agent_type)) |def| def.subagents else .empty;
 }
 
 pub fn setAgentSkills(self: *Self, agent_type: AgentType, filter: skills_mod.Filter) !void {
@@ -953,7 +959,7 @@ pub fn build_system_prompt(
     var allocating = std.Io.Writer.Allocating.init(alloc);
     var w = &allocating.writer;
 
-    const def = self.getAgent(agent_type) orelse return error.UnknownAgent;
+    const def = self.agentDef(agent_type) orelse return error.UnknownAgent;
     _ = try w.write(def.prompt);
     try w.writeByte('\n');
 
@@ -1255,7 +1261,7 @@ test "reload reclaims binding slots released by renamed agents" {
 test "default pool resolves every tool the default agent and toolsets name" {
     const factory = try Self.init(std.testing.allocator, std.testing.io, "/tmp", "/tmp");
     defer factory.deinit();
-    const tools = &factory.getAgent(.general).?.tools;
+    const tools = &factory.agentDef(.general).?.tools;
     for (0..tools.len) |i| try std.testing.expect(factory.findLoaded(tools.nameAt(i)) != null);
     for (r.tools.bash.SET_BASH_BACKGROUND) |name| try std.testing.expect(factory.findLoaded(name) != null);
     try std.testing.expect(factory.findLoaded(r.tools.patch.PatchTool.def.name) != null);
@@ -1290,5 +1296,5 @@ test "tool pool keeps one tool per exposed name and adds toolsets atomically" {
     for (&names, &bufs, 0..) |*name, *buf, i| name.* = try std.fmt.bufPrint(buf, "t{d}", .{i});
     try factory.setAgentTools(.general, &names);
     try std.testing.expectError(error.TooManyTools, factory.addAgentTools(.general, &bash.SET_BASH_BACKGROUND));
-    try std.testing.expectEqual(@as(u8, MAX_AGENT_TOOLS - 1), factory.getAgent(.general).?.tools.len);
+    try std.testing.expectEqual(@as(u8, MAX_AGENT_TOOLS - 1), factory.agentDef(.general).?.tools.len);
 }

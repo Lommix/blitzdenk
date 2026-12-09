@@ -7,31 +7,18 @@ const models = @import("models");
 const agent_run = @import("agent_run.zig");
 const compact = @import("compact.zig");
 const inject = @import("inject.zig");
+const util = @import("util.zig");
 pub const state = @import("agent-state");
+const AgentType = @import("context_factory.zig").AgentType;
 
 const stream_timeout_ms: u64 = 5 * 60 * 1000;
 const stream_idle_timeout_ms: u64 = 120 * 1000;
-
-const PrepareHook = *const fn (?*anyopaque, sdk.options.PrepareStepInfo) anyerror!sdk.options.PrepareStepResult;
-const ToolCallHook = *const fn (?*anyopaque, sdk.options.ToolCallInfo) void;
-const StopHook = *const fn (?*anyopaque, sdk.options.StopInfo) bool;
 
 const LifetimeHooks = struct {
     reminder: ?*const fn (?*anyopaque, *Agent) anyerror!?[]const u8 = null,
     reminder_ctx: ?*anyopaque = null,
     refresh_tools: ?*const fn (?*anyopaque, *Agent) anyerror!void = null,
     refresh_tools_ctx: ?*anyopaque = null,
-};
-
-const RunHooks = struct {
-    history: ?*const fn (?*anyopaque, sdk.options.HistoryChange, []const sdk.Message) anyerror!void = null,
-    history_ctx: ?*anyopaque = null,
-    prepare: ?PrepareHook = null,
-    prepare_ctx: ?*anyopaque = null,
-    tool_call: ?ToolCallHook = null,
-    tool_call_ctx: ?*anyopaque = null,
-    stop: ?StopHook = null,
-    stop_ctx: ?*anyopaque = null,
 };
 
 pub const Status = enum {
@@ -53,7 +40,7 @@ pub const ContextState = struct {
 };
 
 pub const Identity = struct {
-    type_idx: u8 = 0,
+    agent_type: AgentType = .general,
     name: []const u8 = "",
     task_description: []const u8 = "",
     parent: ?u32 = null,
@@ -66,6 +53,16 @@ pub const InitOptions = struct {
     identity: Identity = .{},
     context_limit: u64 = 128 * 1024,
 };
+
+const ModelSettings = struct {
+    model: models.Model,
+    vision: bool,
+    effort: models.ReasoningEffort,
+    reasoning: bool,
+    params: models.ModelParams,
+};
+
+pub const Catalog = enum { skill, capability, mcp, agent };
 
 pub const Flags = struct {
     cwd_seen: bool = false,
@@ -98,22 +95,13 @@ pub const Agent = struct {
     turn_checkpoint: usize = 0,
     tools: []const sdk.Tool = &.{},
     flags: Flags = .{},
-    type_idx: u8,
-    name: []const u8,
-    task_description: []const u8,
-    parent: ?u32,
-    depth: u16,
+    identity: Identity,
     background: bool = false,
-    clean: bool = false,
     /// reap() report consumed; survives until the next run restarts the agent
     reported_task_done: bool = false,
-    cwd: []const u8,
     system_prompt: []const u8 = "",
-    skill_catalog_digest: ?u64 = null,
-    capability_catalog_digest: ?u64 = null,
-    mcp_catalog_digest: ?u64 = null,
+    catalog_digests: std.EnumArray(Catalog, ?u64) = .initFill(null),
     started_mcps: std.ArrayList([]const u8) = .empty,
-    agent_catalog_digest: ?u64 = null,
     lua_hook_digests: inject.LuaHookDigests = .{},
     lua_reload_generation_seen: u64 = 0,
     usage: sdk.Usage = .{},
@@ -136,7 +124,7 @@ pub const Agent = struct {
     tokens_per_second: f32 = 0,
     stop_requested: std.atomic.Value(bool) = .init(false),
     lifetime: LifetimeHooks = .{},
-    run_hooks: RunHooks = .{},
+    upstream_hooks: sdk.options.Hooks = .{},
     tools_dirty: std.atomic.Value(bool) = .init(false),
     task: ?agent_run.RunTask = null,
     compact_task: ?compact.Task = null,
@@ -144,18 +132,15 @@ pub const Agent = struct {
     cache_key: ?[]const u8 = null,
     turn_prompt: ?[]const u8 = null,
     run_model: ?sdk.LanguageModel = null,
-    pending_model: ?models.Model = null,
-    pending_vision: ?bool = null,
-    pending_effort: ?models.ReasoningEffort = null,
-    pending_reasoning: ?bool = null,
-    pending_params: ?models.ModelParams = null,
+    pending_model: ?ModelSettings = null,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, config: models.Config, options: InitOptions) !Agent {
         var metadata = std.heap.ArenaAllocator.init(alloc);
         errdefer metadata.deinit();
-        const name = try metadata.allocator().dupe(u8, options.identity.name);
-        const task_description = try metadata.allocator().dupe(u8, options.identity.task_description);
-        const cwd = try metadata.allocator().dupe(u8, options.identity.cwd);
+        var identity = options.identity;
+        identity.name = try metadata.allocator().dupe(u8, identity.name);
+        identity.task_description = try metadata.allocator().dupe(u8, identity.task_description);
+        identity.cwd = try metadata.allocator().dupe(u8, identity.cwd);
         const params = try config.params.clone(metadata.allocator());
         const model = try models.Model.init(alloc, config);
         var agent = Agent{
@@ -168,13 +153,7 @@ pub const Agent = struct {
             .injection_arena = std.heap.ArenaAllocator.init(alloc),
             .step_arena = std.heap.ArenaAllocator.init(alloc),
             .state_arena = .init(alloc),
-            .type_idx = options.identity.type_idx,
-            .name = name,
-            .task_description = task_description,
-            .parent = options.identity.parent,
-            .depth = options.identity.depth,
-            .cwd = cwd,
-            .clean = options.identity.clean,
+            .identity = identity,
             .context_limit = options.context_limit,
         };
         agent.reasoning_effort = config.reasoning_effort orelse agent.reasoning_effort;
@@ -189,7 +168,7 @@ pub const Agent = struct {
         if (self.task) |*task| task.deinit();
         if (self.messages) |*messages| messages.deinit();
         if (self.compaction_handoff) |handoff| self.alloc.free(handoff);
-        if (self.pending_model) |*model| model.deinit();
+        if (self.pending_model) |*pending| pending.model.deinit();
         self.model.deinit();
         if (self.cache_key) |key| self.alloc.free(key);
         self.state_arena.deinit();
@@ -210,10 +189,14 @@ pub const Agent = struct {
         var owned = try agent_run.OwnedMessages.clone(self.alloc, messages);
         errdefer owned.deinit();
         try self.publishHistory(change, messages);
+        self.adoptMessages(owned);
+        self.turn_checkpoint = 0;
+    }
+
+    fn adoptMessages(self: *Agent, owned: agent_run.OwnedMessages) void {
         if (self.messages) |*previous| previous.deinit();
         self.messages = owned;
         self.history_gen +%= 1;
-        self.turn_checkpoint = 0;
     }
 
     pub fn setSystemPrompt(self: *Agent, prompt: []const u8) !void {
@@ -221,12 +204,12 @@ pub const Agent = struct {
     }
 
     pub fn setTaskDescription(self: *Agent, task: []const u8) !void {
-        self.task_description = try self.metadata.allocator().dupe(u8, task);
+        self.identity.task_description = try self.metadata.allocator().dupe(u8, task);
         try self.publishMetadata(.agent_update);
     }
 
     pub fn setCwd(self: *Agent, cwd: []const u8) !void {
-        self.cwd = try self.metadata.allocator().dupe(u8, cwd);
+        self.identity.cwd = try self.metadata.allocator().dupe(u8, cwd);
         try self.publishMetadata(.agent_update);
         self.flags.cwd_seen = false;
         self.flags.agents_context_files_seen = false;
@@ -247,16 +230,7 @@ pub const Agent = struct {
     pub fn setToolsLive(self: *Agent, tools: []const sdk.Tool) !void {
         _ = self.tool_arena.reset(.free_all);
         self.tools = &.{};
-        const alloc = self.tool_arena.allocator();
-        const cloned = try alloc.alloc(sdk.Tool, tools.len);
-        for (tools, 0..) |tool, i| cloned[i] = .{
-            .name = try alloc.dupe(u8, tool.name),
-            .description = try alloc.dupe(u8, tool.description),
-            .input_schema = try alloc.dupe(u8, tool.input_schema),
-            .execute = tool.execute,
-            .execute_ctx = tool.execute_ctx,
-        };
-        self.tools = cloned;
+        self.tools = try agent_run.cloneTools(self.tool_arena.allocator(), tools);
     }
 
     pub fn startMcp(self: *Agent, name: []const u8) !bool {
@@ -273,46 +247,30 @@ pub const Agent = struct {
     }
 
     pub fn updateModel(self: *Agent, config: models.Config) !void {
-        const params = try config.params.clone(self.metadata.allocator());
-        const replacement = try models.Model.init(self.alloc, config);
-        const effort = config.reasoning_effort orelse self.reasoning_effort;
-        if (self.task != null or self.compact_task != null) {
-            if (self.pending_model) |*stale| stale.deinit();
-            self.pending_model = replacement;
-            self.pending_effort = effort;
-            self.pending_vision = config.vision;
-            self.pending_reasoning = config.reasoning;
-            self.pending_params = params;
-            return;
-        }
-        self.reasoning_effort = effort;
-        self.reasoning = config.reasoning;
-        self.params = params;
-        self.flags.vision = config.vision;
-        self.installModel(replacement);
-        self.markToolsDirty();
-    }
-
-    fn installModel(self: *Agent, replacement: models.Model) void {
-        self.run_model = null;
-        self.model.deinit();
-        self.model = replacement;
-        self.setContextState(.{});
+        const settings: ModelSettings = .{
+            .params = try config.params.clone(self.metadata.allocator()),
+            .model = try models.Model.init(self.alloc, config),
+            .effort = config.reasoning_effort orelse self.reasoning_effort,
+            .vision = config.vision,
+            .reasoning = config.reasoning,
+        };
+        if (self.pending_model) |*stale| stale.model.deinit();
+        self.pending_model = settings;
+        self.applyPendingModel();
     }
 
     pub fn applyPendingModel(self: *Agent) void {
-        if (self.pending_model == null) return;
+        const pending = self.pending_model orelse return;
         if (self.task != null or self.compact_task != null) return;
-        self.flags.vision = self.pending_vision.?;
-        self.pending_vision = null;
-        self.installModel(self.pending_model.?);
         self.pending_model = null;
-        if (self.pending_effort) |effort| self.reasoning_effort = effort;
-        self.pending_effort = null;
-        if (self.pending_reasoning) |reasoning| self.reasoning = reasoning;
-        self.pending_reasoning = null;
-        if (self.pending_params) |params| self.params = params;
-        self.pending_params = null;
+        self.run_model = null;
+        self.model.deinit();
+        self.model = pending.model;
+        self.setContextState(.{});
+        self.flags.vision = pending.vision;
+        self.reasoning_effort = pending.effort;
+        self.reasoning = pending.reasoning;
+        self.params = pending.params;
         self.markToolsDirty();
     }
 
@@ -350,15 +308,10 @@ pub const Agent = struct {
 
     pub fn startCompaction(self: *Agent, fallback_cache_key: ?[]const u8) !bool {
         if (self.task != null or self.compact_task != null) return error.RunInProgress;
-        const estimate = self.currentContextEstimate(self.history());
-        if (!self.compaction.shouldStart(self.history().len, estimate, self.context_limit, self.failureNow())) {
+        const plan = self.planCompaction(self.history()) orelse {
             _ = self.compaction.requested.swap(.none, .acq_rel);
             return false;
-        }
-        const request = self.compaction.requested.swap(.none, .acq_rel);
-        const force = request == .external;
-        const cut_index = if (force) compact.computeForcedCutIndex(self.history()) else compact.computeCutIndex(self.history());
-        if (cut_index == 0 and self.model != .response) return false;
+        };
         if (self.cache_key == null or self.cache_key.?.len == 0) {
             if (fallback_cache_key) |key| {
                 if (key.len > 0) {
@@ -369,10 +322,10 @@ pub const Agent = struct {
             }
         }
         self.compaction.completed_continue_after = null;
-        self.compaction.estimated_input_tokens = estimate;
-        self.compact_task = compact.Task.init(self.alloc, self.io, &self.model, self.tools, self.history(), force);
+        self.compaction.estimated_input_tokens = plan.estimate;
+        self.compact_task = compact.Task.init(self.alloc, self.io, &self.model, self.tools, self.history(), plan.force);
         self.compact_task.?.cache_key = self.cache_key;
-        _ = self.last_active_ns.swap(@intCast(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds), .monotonic);
+        _ = self.last_active_ns.swap(@intCast(self.nowNs()), .monotonic);
         self.status = .compacting;
         self.compact_task.?.start();
         return true;
@@ -411,16 +364,7 @@ pub const Agent = struct {
         }
         run_options.messages = self.history();
         run_options.tools = self.tools;
-        self.run_hooks = .{
-            .history = run_options.hooks.on_history,
-            .history_ctx = run_options.hooks.on_history_ctx,
-            .prepare = run_options.hooks.on_prepare_step,
-            .prepare_ctx = run_options.hooks.on_prepare_step_ctx,
-            .tool_call = run_options.hooks.on_tool_call,
-            .tool_call_ctx = run_options.hooks.on_tool_call_ctx,
-            .stop = run_options.hooks.stop_when,
-            .stop_ctx = run_options.hooks.stop_when_ctx,
-        };
+        self.upstream_hooks = run_options.hooks;
         run_options.hooks.on_prepare_step = prepareStep;
         run_options.hooks.on_prepare_step_ctx = self;
         run_options.hooks.on_tool_call = toolCall;
@@ -479,7 +423,7 @@ pub const Agent = struct {
             .tool_done => {},
             .step => |step| {
                 self.usage.add(step.usage);
-                const step_context_tokens = step.usage.input_tokens + step.usage.cache_read_tokens + step.usage.cache_write_tokens;
+                const step_context_tokens = step.usage.contextTokens();
                 if (step_context_tokens > 0) self.applyProviderContext(step_context_tokens, step.context_estimate, step.compaction_count);
                 self.endStream();
                 self.activity = .processing;
@@ -534,9 +478,7 @@ pub const Agent = struct {
         self.clearRunHooks();
         self.applyPendingModel();
         if (next_messages) |owned| {
-            if (self.messages) |*previous| previous.deinit();
-            self.messages = owned;
-            self.history_gen +%= 1;
+            self.adoptMessages(owned);
             self.flags.turn_canceled = false;
             self.status = .complete;
             self.last_error = null;
@@ -549,11 +491,7 @@ pub const Agent = struct {
             self.resume_options = null;
         } else {
             const has_checkpoint = checkpoint != null;
-            if (checkpoint) |owned| {
-                if (self.messages) |*previous| previous.deinit();
-                self.messages = owned;
-                self.history_gen +%= 1;
-            }
+            if (checkpoint) |owned| self.adoptMessages(owned);
             const blocked_retry = failure != null and failure.? != error.Canceled and self.contextNearLimit();
             if ((is_overflow or blocked_retry) and !self.flags.overflow_recovery and has_checkpoint) {
                 self.flags.overflow_recovery = true;
@@ -653,7 +591,7 @@ pub const Agent = struct {
 
     pub fn retryDue(self: *const Agent) bool {
         if (self.status != .retrying or self.retry_at_ns == 0) return false;
-        const now: i128 = @intCast(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds);
+        const now = self.nowNs();
         return now >= self.retry_at_ns;
     }
 
@@ -668,7 +606,7 @@ pub const Agent = struct {
     fn scheduleRetry(self: *Agent) void {
         self.retry_count += 1;
         const delay_ms = if (self.provider_retry_after_ms) |retry_after| @min(@max(retry_after, 1000), 60_000) else self.retry_delay_ms;
-        const now: i128 = @intCast(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds);
+        const now = self.nowNs();
         self.retry_at_ns = now + @as(i128, delay_ms) * std.time.ns_per_ms;
         self.provider_retry_after_ms = null;
         self.status = .retrying;
@@ -703,15 +641,15 @@ pub const Agent = struct {
 
     fn requestStart(ctx: ?*anyopaque, info: sdk.options.RequestInfo) void {
         const self: *Agent = @ptrCast(@alignCast(ctx.?));
-        _ = self.last_active_ns.swap(@intCast(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds), .monotonic);
+        _ = self.last_active_ns.swap(@intCast(self.nowNs()), .monotonic);
         if (self.task) |*task| task.request_estimate = self.estimateContext(info.messages);
     }
 
     fn prepareStep(ctx: ?*anyopaque, info: sdk.options.PrepareStepInfo) anyerror!sdk.options.PrepareStepResult {
         const self: *Agent = @ptrCast(@alignCast(ctx.?));
         _ = self.step_arena.reset(.free_all);
-        const upstream = if (self.run_hooks.prepare) |hook|
-            try hook(self.run_hooks.prepare_ctx, info)
+        const upstream = if (self.upstream_hooks.on_prepare_step) |hook|
+            try hook(self.upstream_hooks.on_prepare_step_ctx, info)
         else
             sdk.options.PrepareStepResult{};
 
@@ -767,25 +705,32 @@ pub const Agent = struct {
     fn currentContextEstimate(self: *Agent, messages: []const sdk.Message) u64 {
         const estimate = self.estimateContext(messages);
         if (self.task) |*task| {
-            if (task.provider_context_tokens) |tokens| {
-                return tokens +| (if (task.provider_context_estimate > 0) estimate -| task.provider_context_estimate else 0);
-            }
-            return estimate;
+            const tokens = task.provider_context_tokens orelse return estimate;
+            return extrapolateContext(tokens, task.provider_context_estimate, estimate);
         }
         const context = self.contextSnapshot();
-        if (context.from_provider) {
-            return context.tokens +| (if (context.estimate > 0) estimate -| context.estimate else 0);
-        }
+        if (context.from_provider) return extrapolateContext(context.tokens, context.estimate, estimate);
         return @max(context.tokens, estimate);
     }
 
-    fn maybeCompactForStep(self: *Agent, messages: []const sdk.Message) ?[]const sdk.Message {
+    fn extrapolateContext(provider_tokens: u64, basis_estimate: u64, estimate: u64) u64 {
+        if (basis_estimate == 0) return provider_tokens;
+        return provider_tokens +| (estimate -| basis_estimate);
+    }
+
+    const CompactionPlan = struct { estimate: u64, force: bool };
+
+    fn planCompaction(self: *Agent, messages: []const sdk.Message) ?CompactionPlan {
         const estimate = self.currentContextEstimate(messages);
-        if (!self.compaction.shouldStart(messages.len, estimate, self.context_limit, self.failureNow())) return null;
-        const request = self.compaction.requested.swap(.none, .acq_rel);
-        const force = request == .external;
+        if (!self.compaction.shouldStart(messages.len, estimate, self.context_limit, self.nowNs())) return null;
+        const force = self.compaction.requested.swap(.none, .acq_rel) == .external;
         const cut_index = if (force) compact.computeForcedCutIndex(messages) else compact.computeCutIndex(messages);
-        if (self.model != .response and cut_index == 0) return null;
+        if (cut_index == 0 and self.model != .response) return null;
+        return .{ .estimate = estimate, .force = force };
+    }
+
+    fn maybeCompactForStep(self: *Agent, messages: []const sdk.Message) ?[]const sdk.Message {
+        const force = (self.planCompaction(messages) orelse return null).force;
 
         self.status = .compacting;
         defer self.status = .running;
@@ -799,14 +744,14 @@ pub const Agent = struct {
             inline else => |*model| compact.compactOrdinary(scratch.allocator(), self.io, self.run_model orelse model.languageModel(), messages, cancellation, force, cache_key),
         } catch |err| {
             std.log.scoped(.agent).warn("in-step compaction failed ({s}); backing off before retry", .{@errorName(err)});
-            self.compaction.noteFailure(self.failureNow(), err);
+            self.compaction.noteFailure(self.nowNs(), err);
             self.last_error = error.CompactFailed;
             return null;
         };
         defer outcome.deinit();
 
         const cloned = agent_run.cloneMessages(self.step_arena.allocator(), outcome.messages.messages) catch |err| {
-            self.compaction.noteFailure(self.failureNow(), err);
+            self.compaction.noteFailure(self.nowNs(), err);
             self.last_error = error.CompactFailed;
             return null;
         };
@@ -828,17 +773,17 @@ pub const Agent = struct {
 
     fn toolCall(ctx: ?*anyopaque, info: sdk.options.ToolCallInfo) void {
         const self: *Agent = @ptrCast(@alignCast(ctx.?));
-        if (self.run_hooks.tool_call) |hook| hook(self.run_hooks.tool_call_ctx, info);
+        if (self.upstream_hooks.on_tool_call) |hook| hook(self.upstream_hooks.on_tool_call_ctx, info);
     }
 
     fn stopWhen(ctx: ?*anyopaque, info: sdk.options.StopInfo) bool {
         const self: *Agent = @ptrCast(@alignCast(ctx.?));
-        if (self.run_hooks.stop) |hook| if (hook(self.run_hooks.stop_ctx, info)) return true;
+        if (self.upstream_hooks.stop_when) |hook| if (hook(self.upstream_hooks.stop_when_ctx, info)) return true;
         return self.stop_requested.load(.acquire);
     }
 
     fn clearRunHooks(self: *Agent) void {
-        self.run_hooks = .{};
+        self.upstream_hooks = .{};
         self.stop_requested.store(false, .release);
     }
 
@@ -862,9 +807,7 @@ pub const Agent = struct {
                 self.status = .failed;
                 return true;
             };
-            if (self.messages) |*previous| previous.deinit();
-            self.messages = value.messages;
-            self.history_gen +%= 1;
+            self.adoptMessages(value.messages);
             self.turn_checkpoint = 0;
             self.compaction.last_compacted_message_count = self.history().len;
             self.compaction.last_compacted_estimate = self.contextSnapshot().tokens;
@@ -881,7 +824,7 @@ pub const Agent = struct {
                 };
             }
         } else if (failure) |err| {
-            self.compaction.noteFailure(self.failureNow(), err);
+            self.compaction.noteFailure(self.nowNs(), err);
             self.compaction.resetInFlight();
             self.last_error = err;
             self.status = if (err == error.Canceled) .canceled else .failed;
@@ -889,8 +832,8 @@ pub const Agent = struct {
         return true;
     }
 
-    fn failureNow(self: *Agent) i128 {
-        return @intCast(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds);
+    fn nowNs(self: *const Agent) i128 {
+        return util.nowNs(self.io, .real);
     }
 
     fn appendHistory(self: *Agent, messages: []const sdk.Message) !void {
@@ -910,22 +853,19 @@ pub const Agent = struct {
 
     pub fn publishMetadata(self: *Agent, kind: @import("session_store.zig").Kind) !void {
         const store = self.journal orelse return;
-        try store.enqueue(.{ .kind = kind, .agentID = self.journal_id, .name = self.name, .type_idx = self.type_idx, .parent = self.parent, .depth = self.depth, .cwd = self.cwd, .background = self.background, .clean = self.clean, .task_description = self.task_description });
+        try store.enqueue(.{ .kind = kind, .agentID = self.journal_id, .name = self.identity.name, .type_idx = @backingInt(self.identity.agent_type), .parent = self.identity.parent, .depth = self.identity.depth, .cwd = self.identity.cwd, .background = self.background, .clean = self.identity.clean, .task_description = self.identity.task_description });
     }
 
     fn historyChanged(ctx: ?*anyopaque, change: sdk.options.HistoryChange, messages: []const sdk.Message) !void {
         const self: *Agent = @ptrCast(@alignCast(ctx.?));
         try self.publishHistory(change, messages);
-        if (self.run_hooks.history) |hook| try hook(self.run_hooks.history_ctx, change, messages);
+        if (self.upstream_hooks.on_history) |hook| try hook(self.upstream_hooks.on_history_ctx, change, messages);
     }
 
     fn resetInjectDigests(self: *Agent) void {
         self.flags.cwd_seen = false;
         self.flags.agents_context_files_seen = false;
-        self.skill_catalog_digest = null;
-        self.capability_catalog_digest = null;
-        self.mcp_catalog_digest = null;
-        self.agent_catalog_digest = null;
+        self.catalog_digests = .initFill(null);
         self.lua_hook_digests.map.clearRetainingCapacity();
     }
 
@@ -957,7 +897,7 @@ pub const Agent = struct {
 
     fn recordOutput(self: *Agent, bytes: usize) void {
         self.stream_output_bytes += bytes;
-        const now: i128 = @intCast(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds);
+        const now = self.nowNs();
         if (self.stream_started_ns == 0) self.stream_started_ns = now;
         const elapsed = now - self.stream_started_ns;
         const min_ns: i128 = std.time.ns_per_s / 50;
@@ -1012,7 +952,7 @@ test "agent owns SDK state and adopts completed history" {
         .model = "model",
         .base_url = "https://example.com/v1",
         .params = .{ .openai = .{} },
-    }, .{ .identity = .{ .name = "worker", .cwd = "/tmp", .type_idx = 2 } });
+    }, .{ .identity = .{ .name = "worker", .cwd = "/tmp", .agent_type = @fromBackingInt(2) } });
     defer agent.deinit();
     try agent.setMessages(&.{sdk.UserMessage("old")});
     try agent.queueMessages(&.{sdk.UserMessage("queued")});
@@ -1036,8 +976,8 @@ test "agent owns SDK state and adopts completed history" {
     try std.testing.expectEqualStrings("queued", agent.history()[2].text());
     try std.testing.expectEqualStrings("done", agent.history()[3].text());
     try std.testing.expectEqual(@as(u64, 15), agent.usage.total_tokens);
-    try std.testing.expectEqualStrings("worker", agent.name);
-    try std.testing.expectEqualStrings("/tmp", agent.cwd);
+    try std.testing.expectEqualStrings("worker", agent.identity.name);
+    try std.testing.expectEqualStrings("/tmp", agent.identity.cwd);
     Agent.toolCall(&agent, .{ .tool_call_id = "call", .tool_name = "run", .step = 1 });
     try std.testing.expect(!Agent.stopWhen(&agent, .{ .step = 1, .messages = &.{}, .tool_results = &.{} }));
 }
@@ -1103,7 +1043,7 @@ test "forced model update swaps idle agents and defers busy agents" {
     });
     try std.testing.expectEqualStrings("model-b", agent.model.languageModel().modelId());
     try std.testing.expectEqual(models.ReasoningEffort.medium, agent.reasoning_effort);
-    try std.testing.expectEqual(models.ReasoningEffort.max, agent.pending_effort.?);
+    try std.testing.expectEqual(models.ReasoningEffort.max, agent.pending_model.?.effort);
     try std.testing.expect(agent.pending_model != null);
 
     Fixture.release.store(true, .release);
@@ -1113,7 +1053,6 @@ test "forced model update swaps idle agents and defers busy agents" {
     try std.testing.expectEqualStrings("model-c", agent.model.languageModel().modelId());
     try std.testing.expectEqual(models.ReasoningEffort.max, agent.reasoning_effort);
     try std.testing.expect(agent.pending_model == null);
-    try std.testing.expect(agent.pending_effort == null);
     try std.testing.expect(agent.run_model == null);
 }
 
@@ -1220,7 +1159,7 @@ test "scheduled retry waits for the provider retry-after hint instead of the def
     try agent.startModel(.{ .ctx = &fixture, .vtable = &vtable }, .{ .prompt = "hi" });
     agent.task.?.wait();
     while (agent.drain(2, &agent, Fixture.collect) != 0) {}
-    const before_reap_ns: i128 = @intCast(std.Io.Clock.Timestamp.now(agent.io, .real).raw.nanoseconds);
+    const before_reap_ns = util.nowNs(agent.io, .real);
     try std.testing.expect(agent.reap());
     try std.testing.expectEqual(Status.retrying, agent.status);
     try std.testing.expectEqual(@as(u32, 1), agent.retry_count);

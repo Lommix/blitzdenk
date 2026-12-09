@@ -21,9 +21,9 @@ const StartArgs = struct {
 };
 
 fn startMcp(ctx: r.r.tools.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
-    const args = r.parseArgs(StartArgs, ctx, call) orelse return r.errResult(call, "invalid JSON arguments");
+    const args = r.parseArgs(StartArgs, ctx, call) orelse return r.errResult("invalid JSON arguments");
 
-    const app: *@import("../app.zig").App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     var buf: [128]u8 = undefined;
     var w = r.tui.AnsiWriter.init(&buf);
     w.styled(.{ .modifier = .{ .bold = true }, .fg = app.theme.text_hl }, "starting mcp ");
@@ -34,11 +34,11 @@ fn startMcp(ctx: r.r.tools.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutp
     defer app.lua_vm.vm_mu.unlock(ctx.io);
     const server = app.lua_vm.mcpName(args.name) orelse {
         const msg = std.fmt.allocPrint(ctx.alloc, "unknown MCP name: {s}", .{args.name}) catch "unknown MCP name";
-        return r.errResult(call, msg);
+        return r.errResult(msg);
     };
     app.cmd_queue.append(ctx.io, .{ .start_mcp = .{ .agent_id = ctx.base.self_id, .name = server } }) catch |err| {
         const msg = std.fmt.allocPrint(ctx.alloc, "failed to queue MCP reload: {s}", .{@errorName(err)}) catch "failed to queue MCP reload";
-        return r.errResult(call, msg);
+        return r.errResult(msg);
     };
-    return r.okResult(call, "MCP start requested; tools will be available on the next turn");
+    return r.okResult("MCP start requested; tools will be available on the next turn");
 }

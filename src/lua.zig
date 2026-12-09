@@ -23,15 +23,31 @@ fn hookLog(comptime level: std.log.Level, comptime fmt: []const u8, args: anytyp
     }
 }
 
-pub const REQ_STATUS_PENDING: c_int = 0;
-pub const REQ_STATUS_APPROVED: c_int = 1;
-pub const REQ_STATUS_DENIED: c_int = 2;
-pub const REQ_STATUS_CHOICE: c_int = 3;
-pub const REQ_STATUS_MESSAGE: c_int = 4;
-pub const AWAIT_COMPLETE: c_int = 1;
-pub const AWAIT_FAILED: c_int = 2;
-pub const AWAIT_CANCELED: c_int = 3;
-pub const AWAIT_INVALID: c_int = 4;
+pub const RequestStatus = enum(c_int) { pending = 0, approved = 1, denied = 2, choice = 3, message = 4 };
+
+pub const AwaitStatus = enum(c_int) {
+    complete = 1,
+    failed = 2,
+    canceled = 3,
+    invalid = 4,
+
+    pub fn ofSlot(slot_state: r.agent_registry.SlotState) ?AwaitStatus {
+        return switch (slot_state) {
+            .complete => .complete,
+            .failed => .failed,
+            .free, .reserved, .active => null,
+        };
+    }
+
+    pub fn ofAgent(status: r.agent.Status) ?AwaitStatus {
+        return switch (status) {
+            .complete => .complete,
+            .failed => .failed,
+            .canceled => .canceled,
+            .idle, .running, .retrying, .compacting => null,
+        };
+    }
+};
 // ----------------------------
 
 const LuaFnRef = struct {
@@ -526,15 +542,15 @@ pub const Blitz = LuaType{
             .{ .name = "hooks", .ty = BlitzHooks },
             .{ .name = "permissions", .ty = BlitzPermissions },
             .{ .name = "AGENT_GENERAL", .ty = LuaType.integer, .value = .{ .integer = 0 } },
-            .{ .name = "REQ_STATUS_PENDING", .ty = LuaType.integer, .value = .{ .integer = lua.REQ_STATUS_PENDING } },
-            .{ .name = "REQ_STATUS_APPROVED", .ty = LuaType.integer, .value = .{ .integer = lua.REQ_STATUS_APPROVED } },
-            .{ .name = "REQ_STATUS_DENIED", .ty = LuaType.integer, .value = .{ .integer = lua.REQ_STATUS_DENIED } },
-            .{ .name = "REQ_STATUS_CHOICE", .ty = LuaType.integer, .value = .{ .integer = lua.REQ_STATUS_CHOICE } },
-            .{ .name = "REQ_STATUS_MESSAGE", .ty = LuaType.integer, .value = .{ .integer = lua.REQ_STATUS_MESSAGE } },
-            .{ .name = "AWAIT_COMPLETE", .ty = LuaType.integer, .value = .{ .integer = lua.AWAIT_COMPLETE } },
-            .{ .name = "AWAIT_FAILED", .ty = LuaType.integer, .value = .{ .integer = lua.AWAIT_FAILED } },
-            .{ .name = "AWAIT_CANCELED", .ty = LuaType.integer, .value = .{ .integer = lua.AWAIT_CANCELED } },
-            .{ .name = "AWAIT_INVALID", .ty = LuaType.integer, .value = .{ .integer = lua.AWAIT_INVALID } },
+            .{ .name = "REQ_STATUS_PENDING", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.RequestStatus.pending) } },
+            .{ .name = "REQ_STATUS_APPROVED", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.RequestStatus.approved) } },
+            .{ .name = "REQ_STATUS_DENIED", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.RequestStatus.denied) } },
+            .{ .name = "REQ_STATUS_CHOICE", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.RequestStatus.choice) } },
+            .{ .name = "REQ_STATUS_MESSAGE", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.RequestStatus.message) } },
+            .{ .name = "AWAIT_COMPLETE", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.AwaitStatus.complete) } },
+            .{ .name = "AWAIT_FAILED", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.AwaitStatus.failed) } },
+            .{ .name = "AWAIT_CANCELED", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.AwaitStatus.canceled) } },
+            .{ .name = "AWAIT_INVALID", .ty = LuaType.integer, .value = .{ .integer = @backingInt(lua.AwaitStatus.invalid) } },
             .{
                 .name = "register_tool",
                 .desc = "Register a tool.",
@@ -723,20 +739,20 @@ pub const Blitz = LuaType{
                             if (slot_state == .free or slot_state == .reserved) continue;
                             const agent = if (slot.agent) |*ag| ag else continue;
                             const id = r.AgentId{ .index = @intCast(index), .generation = slot.generation };
-                            const parent: ?r.AgentId = if (agent.parent) |p| r.AgentId.unpack(p) else null;
+                            const parent: ?r.AgentId = if (agent.identity.parent) |p| r.AgentId.unpack(p) else null;
                             rows[count] = .{
                                 .agent_id = id,
-                                .name = agent.name,
-                                .task = agent.task_description,
+                                .name = agent.identity.name,
+                                .task = agent.identity.task_description,
                                 .state = agentStateLabel(slot_state, agent),
                                 .ctx = agent.contextPercent(),
                                 .context_tokens = agent.contextSnapshot().tokens,
                                 .context_limit = agent.context_limit,
                                 .model = agent.model.languageModel().modelId(),
-                                .main = if (a.main_agent_id) |main| main.pack() == id.pack() else false,
+                                .main = a.main_agent_id == id,
                                 .background = agent.background,
                                 .parent = parent,
-                                .depth = agent.depth,
+                                .depth = agent.identity.depth,
                                 .tps = agent.tokens_per_second,
                                 .queued = @intCast(agent.queued_messages.items.len),
                                 .last_active = @intCast(@divTrunc(agent.last_active_ns.fetchAdd(0, .monotonic), std.time.ns_per_ms)),
@@ -761,12 +777,11 @@ pub const Blitz = LuaType{
 
                     fn lua_fn(a: *r.app.App) ![]Row {
                         var count: usize = 0;
-                        var i: u32 = 0;
-                        const total = a.context_factory.agentSlotCount();
-                        while (i < total) : (i += 1) {
-                            const def = a.context_factory.agentTypeAt(i) orelse continue;
+                        var agents_it = a.context_factory.registeredAgents();
+                        while (agents_it.next()) |entry| {
+                            const def = entry.def;
                             rows[count] = .{
-                                .agent_type = i,
+                                .agent_type = @backingInt(entry.agent_type),
                                 .name = def.name,
                                 .description = def.description,
                                 .in_agent_tool = def.in_agent_tool,
@@ -834,13 +849,7 @@ pub const Blitz = LuaType{
                                 slot.rate_limit = args.rate_limit orelse 0;
                                 if (args.session_key_header) |header| if (!slot.setSessionKeyHeader(header)) return error.SessionHeaderTooLong;
 
-                                const ptype: r.models.Kind = blk: {
-                                    if (std.mem.eql(u8, args.type, "openai")) break :blk .openai;
-                                    if (std.mem.eql(u8, args.type, "response")) break :blk .response;
-                                    if (std.mem.eql(u8, args.type, "anthropic")) break :blk .anthropic;
-                                    return error.UnknownProviderType;
-                                };
-                                slot.kind = ptype;
+                                slot.kind = std.meta.stringToEnum(r.models.Kind, args.type) orelse return error.UnknownProviderType;
 
                                 return a.config.commitProvider();
                             }
@@ -1295,7 +1304,7 @@ pub const Blitz = LuaType{
                     .fn_ptr = LuaFnBind((struct {
                         fn lua_fn(state: *c.lua_State, a: *r.app.App, agent_type: r.ContextFactory.AgentType, mcp_id: u32) !void {
                             if (try isToolVm(state)) return;
-                            _ = a.context_factory.agentTypeAt(@backingInt(agent_type)) orelse return error.UnknownAgent;
+                            _ = a.context_factory.agentDef(agent_type) orelse return error.UnknownAgent;
                             const vm = a.lua_vm;
                             if (mcp_id == 0 or mcp_id > vm.mcp_entries.items.len) return error.InvalidMcpId;
                             const entry = &vm.mcp_entries.items[mcp_id - 1];
@@ -1481,7 +1490,7 @@ pub const Blitz = LuaType{
                             defer a.exec_pool.alloc.free(result.stdout);
                             defer a.exec_pool.alloc.free(result.stderr);
 
-                            const success = result.ty == .success;
+                            const success = result.termination.succeeded();
                             const use_stderr = !success and result.stderr.len > 0;
                             const raw = if (use_stderr) result.stderr else result.stdout;
                             const truncation_marker: ?[]const u8 = if (use_stderr)
@@ -2586,14 +2595,7 @@ const BlitzCmd = LuaType{ .table_def = .{ .name = "BlitzCmd", .fields = &.{
             .args = &.{ .{ .name = "role", .ty = LuaType.string }, .{ .name = "text", .ty = LuaType.string } },
             .fn_ptr = LuaFnBind((struct {
                 fn lua_fn(_: *c.lua_State, a: *r.app.App, role_str: []const u8, text: []const u8) !void {
-                    const role: r.app.TimelineRole = if (std.mem.eql(u8, role_str, "system"))
-                        .system
-                    else if (std.mem.eql(u8, role_str, "user"))
-                        .user
-                    else if (std.mem.eql(u8, role_str, "agent"))
-                        .agent
-                    else
-                        return error.InvalidRole;
+                    const role = std.meta.stringToEnum(r.app.TimelineRole, role_str) orelse return error.InvalidRole;
 
                     var parts = try a.sessionAlloc().alloc(r.app.TimelinePart, 1);
                     parts[0] = .{ .message = text };
@@ -2624,7 +2626,7 @@ const BlitzCmd = LuaType{ .table_def = .{ .name = "BlitzCmd", .fields = &.{
                         const id = a.registry.reserve(null) orelse return;
                         a.cmd_queue.append(a.io, .{ .spawn_agent = .{
                             .agent_id = id,
-                            .agent_type = @backingInt(r.ContextFactory.AgentType.general),
+                            .agent_type = .general,
                             .prompt = &parts,
                             .timeline_entry = entry,
                             .cwd = a.cwd,
@@ -2698,6 +2700,39 @@ const BlitzCmd = LuaType{ .table_def = .{ .name = "BlitzCmd", .fields = &.{
     },
 } } };
 
+const LuaSpawnArgs = struct {
+    parent_id: ?r.AgentId = null,
+    prompt: []const u8,
+    agent_type: ?u32 = null,
+    cwd: ?[]const u8 = null,
+    background: ?bool = null,
+    task: ?[]const u8 = null,
+    clean: ?bool = null,
+    on_complete: ?LuaFnRef = null,
+};
+
+fn queueLuaSpawn(a: *r.app.App, vm: *LuaVm, spawn: LuaSpawnArgs) !r.AgentId {
+    const raw_cwd = spawn.cwd orelse "";
+    const cwd = if (raw_cwd.len > 0)
+        std.fs.path.resolve(vm.luaArena(), &.{ a.spawnCwd(spawn.parent_id), raw_cwd }) catch return error.InvalidCwd
+    else
+        "";
+    const agent_type: r.ContextFactory.AgentType = if (spawn.agent_type) |t| try .fromLuaInt(t) else .general;
+    const id = a.registry.reserve(spawn.parent_id) orelse return error.NoAgentSlots;
+    errdefer a.registry.releaseReservation(id);
+    try a.cmd_queue.append(a.io, .{ .spawn_agent = .{
+        .agent_id = id,
+        .parent_id = spawn.parent_id,
+        .prompt = &.{.{ .text = spawn.prompt }},
+        .agent_type = agent_type,
+        .cwd = cwd,
+        .background = spawn.background orelse false,
+        .task = spawn.task orelse "",
+        .clean = spawn.clean orelse false,
+    } });
+    return id;
+}
+
 fn enqueueAgentTermination(a: *r.app.App, agent_id: r.AgentId, command: r.cmd.Command) ![]const u8 {
     if (a.registry.get(agent_id) == null) return "Not Found";
     try a.cmd_queue.append(a.io, command);
@@ -2716,17 +2751,6 @@ const BlitzAgent = LuaType{ .table_def = .{ .name = "BlitzAgent", .fields = &.{
                     const a = requireAppFromRegistry(state, "agent.spawn: app not initialized") orelse return 0;
                     const vm = requireVm(state, "agent.spawn: no active lua vm") orelse return 0;
 
-                    const SpawnArgs = struct {
-                        parent_id: ?r.AgentId = null,
-                        prompt: []const u8,
-                        agent_type: ?u32 = null,
-                        cwd: ?[]const u8 = null,
-                        background: ?bool = null,
-                        task: ?[]const u8 = null,
-                        clean: ?bool = null,
-                        on_complete: ?LuaFnRef = null,
-                    };
-
                     if (c.lua_type(state, 1) == c.LUA_TTABLE) {
                         _ = c.lua_getfield(state, 1, "on_complete");
                         const oc_type = c.lua_type(state, -1);
@@ -2741,7 +2765,7 @@ const BlitzAgent = LuaType{ .table_def = .{ .name = "BlitzAgent", .fields = &.{
                         }
                     }
 
-                    const spawn = switch (readAnyValueAlloc(SpawnArgs, state, "agent.spawn", 1, vm.luaArena())) {
+                    const spawn = switch (readAnyValueAlloc(LuaSpawnArgs, state, "agent.spawn", 1, vm.luaArena())) {
                         .ok => |v| v,
                         .err => |msg| {
                             _ = c.luaL_error(state, "%s", msg.ptr);
@@ -2749,53 +2773,17 @@ const BlitzAgent = LuaType{ .table_def = .{ .name = "BlitzAgent", .fields = &.{
                         },
                     };
 
-                    var resolved_cwd: []const u8 = "";
-                    if (spawn.cwd) |raw_cwd| {
-                        if (raw_cwd.len > 0) {
-                            const base = if (spawn.parent_id) |pid|
-                                if (a.registry.get(pid)) |parent| parent.cwd else a.cwd
-                            else
-                                a.cwd;
-                            resolved_cwd = std.fs.path.resolve(vm.luaArena(), &.{ base, raw_cwd }) catch {
-                                unrefSpawnCb(state, spawn.on_complete);
-                                _ = c.luaL_error(state, "agent.spawn: invalid cwd");
-                                return 0;
-                            };
-                        }
-                    }
-
-                    var args: r.cmd.Command.SpawnArgs = .{
-                        .agent_id = .{ .index = 0, .generation = 0 },
-                        .parent_id = spawn.parent_id,
-                        .prompt = &.{},
-                        .cwd = resolved_cwd,
-                        .background = spawn.background orelse false,
-                        .task = spawn.task orelse "",
-                        .clean = spawn.clean orelse false,
-                    };
-                    if (spawn.agent_type) |t| {
-                        if (t > std.math.maxInt(u8)) {
-                            unrefSpawnCb(state, spawn.on_complete);
-                            _ = c.luaL_error(state, "agent.spawn: agent_type out of range");
-                            return 0;
-                        }
-                        args.agent_type = @intCast(t);
-                    }
-                    const parts = [_]r.sdk.Part{.{ .text = spawn.prompt }};
-                    args.prompt = &parts;
-
-                    const id = a.registry.reserve(spawn.parent_id) orelse {
+                    const id = queueLuaSpawn(a, vm, spawn) catch |err| {
                         unrefSpawnCb(state, spawn.on_complete);
-                        c.lua_pushnil(state);
-                        return 1;
-                    };
-                    args.agent_id = id;
-
-                    a.cmd_queue.append(a.io, .{ .spawn_agent = args }) catch {
-                        a.registry.releaseReservation(id);
-                        unrefSpawnCb(state, spawn.on_complete);
-                        c.lua_pushnil(state);
-                        return 1;
+                        switch (err) {
+                            error.InvalidCwd => _ = c.luaL_error(state, "agent.spawn: invalid cwd"),
+                            error.UnknownAgent => _ = c.luaL_error(state, "agent.spawn: agent_type out of range"),
+                            else => {
+                                c.lua_pushnil(state);
+                                return 1;
+                            },
+                        }
+                        return 0;
                     };
                     if (vm.owner) |owner| a.addToolChild(owner.agent_id, owner.call_id, id) catch {};
                     if (spawn.on_complete) |cb| {
@@ -2839,52 +2827,19 @@ const BlitzAgent = LuaType{ .table_def = .{ .name = "BlitzAgent", .fields = &.{
                     const vm = requireVm(state, "agent.await: no active lua vm") orelse return 0;
                     const id = readAgentIdArg(state, "agent.await", 1);
                     const io = a.io;
-                    if (a.registry.state(id) == null) {
-                        c.lua_pushinteger(state, AWAIT_INVALID);
-                        return 1;
-                    }
-                    const slot = &a.registry.slots[id.index];
-
-                    switch (slot.state.load(.acquire)) {
-                        .complete => {
-                            c.lua_pushinteger(state, AWAIT_COMPLETE);
-                            return 1;
-                        },
-                        .failed => {
-                            c.lua_pushinteger(state, AWAIT_FAILED);
-                            return 1;
-                        },
-                        .free => {
-                            c.lua_pushinteger(state, AWAIT_INVALID);
-                            return 1;
-                        },
-                        .reserved, .active => {},
-                    }
+                    const before = a.registry.state(id) orelse return pushAwaitStatus(state, .invalid);
+                    if (AwaitStatus.ofSlot(before)) |status| return pushAwaitStatus(state, status);
 
                     if (vm.main_thread_id != 0) {
                         _ = c.luaL_error(state, "agent.await: not available in the main vm");
                         return 0;
                     }
                     vm.vm_mu.unlock(io);
-                    slot.event.wait(io) catch {
-                        vm.vm_mu.lockUncancelable(io);
-                        c.lua_pushinteger(state, AWAIT_CANCELED);
-                        return 1;
-                    };
+                    const woke = if (a.registry.slots[id.index].event.wait(io)) |_| true else |_| false;
                     vm.vm_mu.lockUncancelable(io);
 
-                    if (a.registry.state(id) == null) {
-                        c.lua_pushinteger(state, AWAIT_CANCELED);
-                        return 1;
-                    }
-                    const slot_now = &a.registry.slots[id.index];
-                    const code: c_int = switch (slot_now.state.load(.acquire)) {
-                        .complete => AWAIT_COMPLETE,
-                        .failed => AWAIT_FAILED,
-                        else => AWAIT_CANCELED,
-                    };
-                    c.lua_pushinteger(state, code);
-                    return 1;
+                    const after = if (woke) a.registry.state(id) else null;
+                    return pushAwaitStatus(state, if (after) |slot_state| AwaitStatus.ofSlot(slot_state) orelse .canceled else .canceled);
                 }
             }).lua_fn,
         } },
@@ -3034,7 +2989,7 @@ const BlitzAgent = LuaType{ .table_def = .{ .name = "BlitzAgent", .fields = &.{
             .fn_ptr = LuaFnBind((struct {
                 fn lua_fn(_: *c.lua_State, a: *r.app.App, agent_id: r.AgentId) ![]const u8 {
                     const agent = a.registry.get(agent_id) orelse return error.AgentNotFound;
-                    return agent.task_description;
+                    return agent.identity.task_description;
                 }
             }).lua_fn, "agent.get_task_description"),
         } },
@@ -3277,10 +3232,15 @@ fn pushNilBool(L: *c.lua_State, ok: bool) c_int {
     return 2;
 }
 
-fn pushStatusNil(L: *c.lua_State, status: c_int) c_int {
-    c.lua_pushinteger(L, status);
+fn pushStatusNil(L: *c.lua_State, status: RequestStatus) c_int {
+    pushAny(L, status);
     c.lua_pushnil(L);
     return 2;
+}
+
+fn pushAwaitStatus(L: *c.lua_State, status: AwaitStatus) c_int {
+    pushAny(L, status);
+    return 1;
 }
 
 fn readAnyValue(comptime T: type, state: *c.lua_State, idx: c_int) ?T {
@@ -3621,25 +3581,13 @@ pub fn fromState(L: *c.lua_State) ?*LuaVm {
 
 fn agentStateLabel(slot_state: r.agent_registry.SlotState, agent: *const r.agent.Agent) []const u8 {
     return switch (slot_state) {
-        .complete => "complete",
-        .failed => "failed",
-        .active => switch (agent.status) {
-            .compacting => "compacting",
-            .retrying => "retrying",
-            .complete => if (agent.isBusy()) "complete" else "waiting",
-            .failed => "failed",
-            .canceled => "canceled",
-            .idle => "idle",
-            .running => switch (agent.activity) {
-                .idle => "running",
-                .processing => "processing",
-                .thinking => "thinking",
-                .writing => "writing",
-                .calling => "calling",
-                .retrying => "retrying",
-            },
-        },
+        .complete, .failed => @tagName(slot_state),
         .free, .reserved => "",
+        .active => switch (agent.status) {
+            .complete => if (agent.isBusy()) "complete" else "waiting",
+            .running => if (agent.activity == .idle) "running" else @tagName(agent.activity),
+            else => @tagName(agent.status),
+        },
     };
 }
 
@@ -3939,7 +3887,7 @@ pub const LuaVm = struct {
 
     fn nowAwakeNs(self: *LuaVm) i128 {
         const a = self.app orelse return 0;
-        return std.Io.Clock.Timestamp.now(a.io, .awake).raw.nanoseconds;
+        return r.util.nowNs(a.io, .awake);
     }
 
     pub fn getLastError(self: *const LuaVm) []const u8 {
@@ -4217,8 +4165,8 @@ pub const LuaVm = struct {
         const a = self.app orelse return;
         const L = self.L;
 
-        a.lua_status_bar_enabled = false;
-        a.lua_status_bar_cache_len = 0;
+        a.lua_status_bar.enabled = false;
+        a.lua_status_bar.len = 0;
 
         _ = c.lua_getglobal(L, "blitz");
         if (c.lua_type(L, -1) != c.LUA_TTABLE) {
@@ -4228,7 +4176,7 @@ pub const LuaVm = struct {
 
         // blitz.status_bar_render = function() return "..." end
         _ = c.lua_getfield(L, -1, "status_bar_render");
-        a.lua_status_bar_enabled = c.lua_type(L, -1) == c.LUA_TFUNCTION;
+        a.lua_status_bar.enabled = c.lua_type(L, -1) == c.LUA_TFUNCTION;
         c.lua_pop(L, 1);
 
         _ = c.lua_getfield(L, -1, "theme");
@@ -4380,7 +4328,7 @@ pub const LuaVm = struct {
 
     /// Run and consume the agent.spawn on_complete callback of `packed_id`.
     /// Main thread only: the main loop after a run ended, or agent teardown.
-    pub fn invokeSpawnCallback(self: *LuaVm, io: std.Io, packed_id: u32, status: c_int) void {
+    pub fn invokeSpawnCallback(self: *LuaVm, io: std.Io, packed_id: u32, status: AwaitStatus) void {
         self.vm_mu.lockUncancelable(io);
         defer self.vm_mu.unlock(io);
 
@@ -4398,7 +4346,7 @@ pub const LuaVm = struct {
             return;
         }
         pushAny(L, r.AgentId.unpack(packed_id));
-        c.lua_pushinteger(L, status);
+        pushAny(L, status);
         const call_status = c.lua_pcallk(L, 2, 0, 0, 0, null);
         if (call_status != 0) self.popError(.action);
         c.luaL_unref(L, c.LUA_REGISTRYINDEX, func_ref);
@@ -4437,7 +4385,7 @@ pub const LuaVm = struct {
         return alloc.dupe(u8, ptr[0..len]) catch null;
     }
 
-    pub fn emitInjectHooks(self: *LuaVm, w: *std.Io.Writer, agent_id: r.AgentId, agent_type: u8, cancel_token: ?*r.sdk.CancellationToken, digests: *r.inject.LuaHookDigests, alloc: std.mem.Allocator) void {
+    pub fn emitInjectHooks(self: *LuaVm, w: *std.Io.Writer, agent_id: r.AgentId, agent_type: r.ContextFactory.AgentType, cancel_token: ?*r.sdk.CancellationToken, digests: *r.inject.LuaHookDigests, alloc: std.mem.Allocator) void {
         const a = self.app orelse return;
         if (!a.lua_inject_hooks_enabled.load(.acquire)) return;
         self.vm_mu.lockUncancelable(a.io);
@@ -5259,8 +5207,7 @@ const ToolCall = r.sdk.ToolCall;
 const ToolResult = r.sdk.ToolOutput;
 const Tool = r.tools.Tool;
 
-fn failedResult(call: ToolCall, msg: []const u8) ToolResult {
-    _ = call;
+fn failedResult(msg: []const u8) ToolResult {
     return .{ .content = msg, .is_error = true };
 }
 
@@ -5274,10 +5221,14 @@ fn errorBody(msg: []const u8) []const u8 {
 }
 
 fn capLuaToolError(ctx: ToolContext, call: ToolCall, msg: []const u8) ToolResult {
-    const sanitized = r.util.sanitizeUtf8(ctx.alloc, msg) catch return failedResult(call, "lua tool error");
+    return failedResult(cappedToolText(ctx, call, msg) orelse "lua tool error");
+}
+
+fn cappedToolText(ctx: ToolContext, call: ToolCall, raw: []const u8) ?[]const u8 {
+    const sanitized = r.util.sanitizeUtf8(ctx.alloc, raw) catch return null;
     const capped = r.tools.capOutput(ctx.io, ctx.alloc, call.id, sanitized);
     if (capped.ptr != sanitized.ptr) ctx.alloc.free(sanitized);
-    return failedResult(call, capped);
+    return capped;
 }
 
 fn loadToolConfig(vm: *LuaVm, a: *r.app.App) !void {
@@ -5312,23 +5263,34 @@ fn luaCancellationHook(L: ?*c.lua_State, ar: [*c]c.lua_Debug) callconv(.c) void 
 /// event tag in registration order. The event bus owns the calling
 /// thread; `await_agent` inside a listener unlocks the sandbox VM mutex
 /// while it waits on the agent slot event.
+const Sandbox = struct {
+    vm: *LuaVm,
+    io: std.Io,
+
+    fn open(app_ptr: *r.app.App, cancel_token: ?*r.sdk.CancellationToken) !Sandbox {
+        const vm = try LuaVm.initTool(app_ptr.gpa);
+        vm.setApp(app_ptr);
+        vm.cancel_token = cancel_token;
+        c.lua_sethook(vm.L, &luaCancellationHook, c.LUA_MASKCOUNT, CANCELLATION_HOOK_INTERVAL);
+        vm.vm_mu.lockUncancelable(app_ptr.io);
+        return .{ .vm = vm, .io = app_ptr.io };
+    }
+
+    fn close(self: Sandbox) void {
+        self.vm.vm_mu.unlock(self.io);
+        c.lua_sethook(self.vm.L, null, 0, 0);
+        self.vm.cancel_token = null;
+        self.vm.deinit();
+    }
+};
+
 pub fn runEventHook(app_ptr: *r.app.App, event: r.events.AppEvent) void {
-    var vm = LuaVm.initTool(app_ptr.gpa) catch {
+    const sandbox = Sandbox.open(app_ptr, &app_ptr.event_bus.hook_cancel) catch {
         hookLog(.err, "hook lua vm init failed", .{});
         return;
     };
-    vm.setApp(app_ptr);
-    defer vm.deinit();
-
-    vm.cancel_token = &app_ptr.event_bus.hook_cancel;
-    c.lua_sethook(vm.L, &luaCancellationHook, c.LUA_MASKCOUNT, CANCELLATION_HOOK_INTERVAL);
-    defer {
-        c.lua_sethook(vm.L, null, 0, 0);
-        vm.cancel_token = null;
-    }
-
-    vm.vm_mu.lockUncancelable(app_ptr.io);
-    defer vm.vm_mu.unlock(app_ptr.io);
+    defer sandbox.close();
+    const vm = sandbox.vm;
 
     app_ptr.lua_vm.vm_mu.lockUncancelable(app_ptr.io);
     loadToolConfig(vm, app_ptr) catch {
@@ -5342,26 +5304,11 @@ pub fn runEventHook(app_ptr: *r.app.App, event: r.events.AppEvent) void {
 }
 
 fn luaToolTrampoline(ctx: ToolContext, call: ToolCall) ToolResult {
-    const app_ptr: *r.app.App = @ptrCast(@alignCast(ctx.base.app orelse return failedResult(call, "lua tool has no app")));
+    const app_ptr = ctx.app();
 
-    var vm = LuaVm.initTool(app_ptr.gpa) catch |err| return failedResult(call, @errorName(err));
-    vm.setApp(app_ptr);
-    defer vm.deinit();
-
-    vm.cancel_token = ctx.cancellation();
-    c.lua_sethook(vm.L, &luaCancellationHook, c.LUA_MASKCOUNT, CANCELLATION_HOOK_INTERVAL);
-    defer {
-        c.lua_sethook(vm.L, null, 0, 0);
-        vm.cancel_token = null;
-    }
-
-    // Reading shared app config/factory state must be serialized against
-    // hot-reload, which mutates it under lua_vm.vm_mu. The sandbox vm_mu is
-    // held for the whole call so a top-level blitz.agent.await in the
-    // config unlocks a locked mutex. Release main before the pcall so the
-    // tool body itself still runs in parallel.
-    vm.vm_mu.lockUncancelable(ctx.io);
-    defer vm.vm_mu.unlock(ctx.io);
+    const sandbox = Sandbox.open(app_ptr, ctx.cancellation()) catch |err| return failedResult(@errorName(err));
+    defer sandbox.close();
+    const vm = sandbox.vm;
 
     var app_lock_released = false;
     app_ptr.lua_vm.vm_mu.lockUncancelable(ctx.io);
@@ -5373,13 +5320,13 @@ fn luaToolTrampoline(ctx: ToolContext, call: ToolCall) ToolResult {
         return capLuaToolError(ctx, call, if (msg.len > 0) errorBody(msg) else "failed to load lua tool config");
     };
 
-    const entry = findEntry(vm, call.name) orelse return failedResult(call, "tool not found");
-    const L = entry.L orelse return failedResult(call, "tool has no lua state");
+    const entry = findEntry(vm, call.name) orelse return failedResult("tool not found");
+    const L = entry.L orelse return failedResult("tool has no lua state");
 
     _ = c.lua_rawgeti(L, c.LUA_REGISTRYINDEX, entry.func_ref);
     if (c.lua_type(L, -1) != c.LUA_TFUNCTION) {
         c.lua_pop(L, 1);
-        return failedResult(call, "tool func is not a function");
+        return failedResult("tool func is not a function");
     }
 
     var bridge = CtxBridge{
@@ -5388,7 +5335,7 @@ fn luaToolTrampoline(ctx: ToolContext, call: ToolCall) ToolResult {
         .tool_call = call,
     };
     if (entry.nested_tools) |grants| {
-        bridge.granted = snapshotGrants(vm.luaArena(), app_ptr.context_factory, grants, ctxVision(&bridge)) catch return failedResult(call, "oom");
+        bridge.granted = snapshotGrants(vm.luaArena(), app_ptr.context_factory, grants, ctxVision(&bridge)) catch return failedResult("oom");
     }
     vm.owner = ctx.owner(call.id);
     pushCtxTable(L, &bridge, entry.state_ref);
@@ -5446,7 +5393,7 @@ fn snapshotGrants(arena: Allocator, factory: *const r.ContextFactory, grants: []
 
 fn interpretReturns(L: *c.lua_State, ctx: ToolContext, call: ToolCall) ToolResult {
     // Single return at top (-1): expect {msg = string|nil, img = table|nil, exit_loop = bool|nil}.
-    if (c.lua_type(L, -1) != c.LUA_TTABLE) return failedResult(call, "lua tool did not return a table");
+    if (c.lua_type(L, -1) != c.LUA_TTABLE) return failedResult("lua tool did not return a table");
 
     _ = c.lua_getfield(L, -1, "exit_loop");
     const exit_loop = c.lua_type(L, -1) == c.LUA_TBOOLEAN and c.lua_toboolean(L, -1) != 0;
@@ -5456,14 +5403,10 @@ fn interpretReturns(L: *c.lua_State, ctx: ToolContext, call: ToolCall) ToolResul
     var len: usize = 0;
     const content_ptr = c.lua_tolstring(L, -1, &len);
     const content_view = if (content_ptr != null) content_ptr[0..len] else "";
-    // Dupe out of Lua memory before pop frees the string.
-    // Lua strings are byte strings; sanitize so invalid UTF-8 from user tools never enters history.
-    const sanitized = r.util.sanitizeUtf8(ctx.alloc, content_view) catch {
+    const content = cappedToolText(ctx, call, content_view) orelse {
         c.lua_pop(L, 1);
-        return failedResult(call, "oom");
+        return failedResult("oom");
     };
-    const content = r.tools.capOutput(ctx.io, ctx.alloc, call.id, sanitized);
-    if (content.ptr != sanitized.ptr) ctx.alloc.free(sanitized);
     c.lua_pop(L, 1);
 
     _ = c.lua_getfield(L, -1, "img");
@@ -5484,7 +5427,7 @@ fn interpretReturns(L: *c.lua_State, ctx: ToolContext, call: ToolCall) ToolResul
         if (d_len > r.tools.MAX_IMAGE_BASE64_BYTES) {
             c.lua_pop(L, 2);
             ctx.alloc.free(content);
-            return failedResult(call, "lua tool image data exceeds the 4MB image limit");
+            return failedResult("lua tool image data exceeds the 4MB image limit");
         }
         const data: ?[]const u8 = if (d_ptr) |p| r.util.sanitizeUtf8(ctx.alloc, p[0..d_len]) catch null else null;
         c.lua_pop(L, 1);
@@ -5784,14 +5727,14 @@ fn luaCtxBatch(L: ?*c.lua_State) callconv(.c) c_int {
 /// Returns 2 (status, payload).
 fn awaitPermAndPush(state: *c.lua_State, io: std.Io, req: *r.permissions.Request) c_int {
     req.event.wait(io) catch {
-        return pushStatusNil(state, REQ_STATUS_DENIED);
+        return pushStatusNil(state, .denied);
     };
 
     switch (req.state) {
-        .pending, .denied, .answers => return pushStatusNil(state, REQ_STATUS_DENIED),
-        .approved => return pushStatusNil(state, REQ_STATUS_APPROVED),
+        .pending, .denied, .answers => return pushStatusNil(state, .denied),
+        .approved => return pushStatusNil(state, .approved),
         .message => |m| {
-            c.lua_pushinteger(state, REQ_STATUS_MESSAGE);
+            pushAny(state, RequestStatus.message);
             _ = c.lua_pushlstring(state, m.ptr, m.len);
         },
     }
@@ -5801,7 +5744,7 @@ fn awaitPermAndPush(state: *c.lua_State, io: std.Io, req: *r.permissions.Request
 fn luaAsk(L: ?*c.lua_State) callconv(.c) c_int {
     const state = L.?;
     const bridge = getBridge(state) orelse {
-        return pushStatusNil(state, REQ_STATUS_DENIED);
+        return pushStatusNil(state, .denied);
     };
 
     const questions = readAskRequest(state, "ctx.ask", 2, bridge.tool_ctx.alloc) orelse return 0;
@@ -5816,15 +5759,15 @@ fn luaAsk(L: ?*c.lua_State) callconv(.c) c_int {
 
     bridge.tool_ctx.base.permissions.send(&perm);
     perm.event.wait(bridge.tool_ctx.io) catch {
-        return pushStatusNil(state, REQ_STATUS_DENIED);
+        return pushStatusNil(state, .denied);
     };
     switch (perm.state) {
         .answers => |answers| {
             defer answers.deinit();
-            c.lua_pushinteger(state, REQ_STATUS_CHOICE);
+            pushAny(state, RequestStatus.choice);
             pushAnswers(state, questions, answers.slice());
         },
-        else => return pushStatusNil(state, REQ_STATUS_DENIED),
+        else => return pushStatusNil(state, .denied),
     }
     return 2;
 }
@@ -5832,11 +5775,11 @@ fn luaAsk(L: ?*c.lua_State) callconv(.c) c_int {
 fn luaApprove(L: ?*c.lua_State) callconv(.c) c_int {
     const state = L.?;
     const bridge = getBridge(state) orelse {
-        return pushStatusNil(state, REQ_STATUS_DENIED);
+        return pushStatusNil(state, .denied);
     };
 
     if (c.lua_type(state, 2) != c.LUA_TSTRING) {
-        return pushStatusNil(state, REQ_STATUS_DENIED);
+        return pushStatusNil(state, .denied);
     }
 
     const description = readAnyValue([]const u8, state, 2).?;
@@ -6344,18 +6287,18 @@ test "spawn on_complete callback runs once with agent id and status" {
         \\blitz.agent.spawn({ prompt = "work", on_complete = "not a function" })
     ));
 
-    vm.invokeSpawnCallback(std.testing.io, packed_id, AWAIT_COMPLETE);
+    vm.invokeSpawnCallback(std.testing.io, packed_id, .complete);
     _ = c.lua_getglobal(vm.L, "cb_id");
     try std.testing.expectEqual(packed_id, @as(u32, @intCast(c.lua_tointegerx(vm.L, -1, null))));
     c.lua_pop(vm.L, 1);
     _ = c.lua_getglobal(vm.L, "cb_status");
-    try std.testing.expectEqual(AWAIT_COMPLETE, c.lua_tointegerx(vm.L, -1, null));
+    try std.testing.expectEqual(@as(c.lua_Integer, @backingInt(AwaitStatus.complete)), c.lua_tointegerx(vm.L, -1, null));
     c.lua_pop(vm.L, 1);
     try std.testing.expectEqual(@as(usize, 0), vm.spawn_callbacks.count());
 
-    vm.invokeSpawnCallback(std.testing.io, packed_id, AWAIT_FAILED);
+    vm.invokeSpawnCallback(std.testing.io, packed_id, .failed);
     _ = c.lua_getglobal(vm.L, "cb_status");
-    try std.testing.expectEqual(AWAIT_COMPLETE, c.lua_tointegerx(vm.L, -1, null));
+    try std.testing.expectEqual(@as(c.lua_Integer, @backingInt(AwaitStatus.complete)), c.lua_tointegerx(vm.L, -1, null));
     c.lua_pop(vm.L, 1);
 
     try vm.exec(
@@ -6533,8 +6476,8 @@ test "skill filters combine lua config and skill metadata" {
 
     const skills = r.skills;
     const reg = &factory.skills;
-    const general = factory.agentTypeAt(0).?;
-    const researcher = factory.agentTypeAt(@backingInt(factory.findAgentType("researcher").?)).?;
+    const general = factory.agentDef(.general).?;
+    const researcher = factory.agentDef(factory.findAgentType("researcher").?).?;
     const research = reg.find("research").?;
     const deploy = reg.find("deploy").?;
     const lua_skill = reg.find("lua").?;
@@ -6842,7 +6785,7 @@ test "inject hooks survive a lua reload without stale arena storage" {
     defer w.deinit();
     var digests: r.inject.LuaHookDigests = .{};
     defer digests.map.deinit(std.testing.allocator);
-    vm.emitInjectHooks(&w.writer, id, 0, null, &digests, std.testing.allocator);
+    vm.emitInjectHooks(&w.writer, id, .general, null, &digests, std.testing.allocator);
     try std.testing.expectEqualStrings("fresh", w.writer.buffered());
 }
 

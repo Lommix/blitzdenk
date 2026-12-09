@@ -83,8 +83,7 @@ pub const Registry = struct {
                 agent.deinit();
             }
         }
-        var iterator = self.model_usage.iterator();
-        while (iterator.next()) |entry| self.alloc.free(entry.key_ptr.*);
+        for (self.model_usage.keys()) |model| self.alloc.free(model);
         self.model_usage.deinit(self.alloc);
         self.* = undefined;
     }
@@ -101,8 +100,7 @@ pub const Registry = struct {
     }
 
     pub fn resetUsage(self: *Registry) void {
-        var iterator = self.model_usage.iterator();
-        while (iterator.next()) |entry| self.alloc.free(entry.key_ptr.*);
+        for (self.model_usage.keys()) |model| self.alloc.free(model);
         self.model_usage.clearRetainingCapacity();
         self.total_usage = .{};
     }
@@ -111,11 +109,8 @@ pub const Registry = struct {
         for (&self.slots, 0..) |*slot, index| {
             if (slot.generation == std.math.maxInt(u16)) continue;
             if (slot.state.cmpxchgStrong(.free, .reserved, .acq_rel, .monotonic) == null) {
-                slot.parent = if (parent) |id| id.pack() else null;
-                slot.generation +%= 1;
-                slot.setCacheKey(index);
                 slot.event.reset();
-                return .{ .index = @intCast(index), .generation = slot.generation };
+                return claim(slot, index, parent);
             }
         }
         // Registry full: claim the oldest unpinned finished slot as this
@@ -138,10 +133,14 @@ pub const Registry = struct {
         self.retire(slot);
         slot.accounted_usage = .{};
         slot.finish_seq = 0;
+        slot.event.set(self.io);
+        return claim(slot, index, parent);
+    }
+
+    fn claim(slot: *Slot, index: usize, parent: ?AgentId) AgentId {
         slot.parent = if (parent) |id| id.pack() else null;
         slot.generation +%= 1;
         slot.setCacheKey(index);
-        slot.event.set(self.io);
         return .{ .index = @intCast(index), .generation = slot.generation };
     }
 
@@ -180,7 +179,7 @@ pub const Registry = struct {
         var agent = try agent_mod.Agent.init(self.alloc, self.io, config, options);
         errdefer agent.deinit();
         if (slot.cacheKey()) |key| agent.cache_key = try self.alloc.dupe(u8, key);
-        slot.parent = agent.parent;
+        slot.parent = agent.identity.parent;
         slot.agent = agent;
         slot.state.store(.active, .release);
         return &slot.agent.?;
@@ -252,11 +251,7 @@ pub const Registry = struct {
         };
         const previous = slot.state.load(.acquire);
         slot.state.store(state_value, .release);
-        if (state_value != .active and previous != state_value) {
-            self.stampFinished(slot);
-            self.accountUsage(slot);
-            slot.event.set(self.io);
-        }
+        if (state_value != .active and previous != state_value) self.markFinished(slot);
         return true;
     }
 
@@ -290,9 +285,7 @@ pub const Registry = struct {
                 agent.last_error = err;
                 agent.status = .failed;
                 slot.state.store(.failed, .release);
-                self.stampFinished(slot);
-                self.accountUsage(slot);
-                slot.event.set(self.io);
+                self.markFinished(slot);
             };
         }
     }
@@ -390,7 +383,7 @@ pub const Registry = struct {
     pub fn usage(self: *const Registry) sdk.Usage {
         var result = self.total_usage;
         for (&self.slots) |*slot| {
-            if (slot.agent) |*agent| result.add(usageDifference(agent.usage, slot.accounted_usage));
+            if (slot.agent) |*agent| result.add(agent.usage.since(slot.accounted_usage));
         }
         return result;
     }
@@ -403,27 +396,20 @@ pub const Registry = struct {
         }
         for (&self.slots) |*slot| {
             const agent = if (slot.agent) |*value| value else continue;
-            const added = usageDifference(agent.usage, slot.accounted_usage);
-            if (std.meta.eql(added, .{})) continue;
-            const model = agent.model.languageModel().modelId();
-            const gop = try by_model.getOrPut(alloc, model);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = alloc.dupe(u8, model) catch {
-                    _ = by_model.pop();
-                    return error.OutOfMemory;
-                };
-                gop.value_ptr.* = .{};
-            }
-            gop.value_ptr.*.add(added);
+            const added = agent.usage.since(slot.accounted_usage);
+            if (added.isZero()) continue;
+            try addToModelMap(&by_model, alloc, agent.model.languageModel().modelId(), added);
         }
         const result = try alloc.alloc(ModelUsage, by_model.count());
         for (by_model.keys(), by_model.values(), result) |model, value, *entry| entry.* = .{ .model = model, .usage = value };
         return result;
     }
 
-    fn stampFinished(self: *Registry, slot: *Slot) void {
+    fn markFinished(self: *Registry, slot: *Slot) void {
         slot.finish_seq = self.finish_counter;
         self.finish_counter +%= 1;
+        self.accountUsage(slot);
+        slot.event.set(self.io);
     }
 
     fn slotFor(self: *Registry, id: AgentId) ?*Slot {
@@ -440,8 +426,8 @@ pub const Registry = struct {
 
     fn accountUsage(self: *Registry, slot: *Slot) void {
         const agent = if (slot.agent) |*value| value else return;
-        const added = usageDifference(agent.usage, slot.accounted_usage);
-        if (added.total_tokens == 0 and added.input_tokens == 0 and added.output_tokens == 0 and added.reasoning_tokens == 0 and added.cache_read_tokens == 0 and added.cache_write_tokens == 0) return;
+        const added = agent.usage.since(slot.accounted_usage);
+        if (added.isZero()) return;
         self.total_usage.add(added);
         slot.accounted_usage = agent.usage;
         self.addModelUsage(agent.model.languageModel().modelId(), added);
@@ -449,17 +435,21 @@ pub const Registry = struct {
 
     pub fn addHistoricalUsage(self: *Registry, model: []const u8, amount: sdk.Usage) void {
         self.total_usage.add(amount);
-        if (std.meta.eql(amount, .{})) return;
+        if (amount.isZero()) return;
         self.addModelUsage(model, amount);
     }
 
     fn addModelUsage(self: *Registry, model: []const u8, amount: sdk.Usage) void {
         if (model.len == 0) return;
-        const entry = self.model_usage.getOrPut(self.alloc, model) catch return;
+        addToModelMap(&self.model_usage, self.alloc, model, amount) catch {};
+    }
+
+    fn addToModelMap(map: *std.StringArrayHashMapUnmanaged(sdk.Usage), alloc: std.mem.Allocator, model: []const u8, amount: sdk.Usage) !void {
+        const entry = try map.getOrPut(alloc, model);
         if (!entry.found_existing) {
-            entry.key_ptr.* = self.alloc.dupe(u8, model) catch {
-                _ = self.model_usage.pop();
-                return;
+            entry.key_ptr.* = alloc.dupe(u8, model) catch |err| {
+                _ = map.pop();
+                return err;
             };
             entry.value_ptr.* = .{};
         }
@@ -470,12 +460,10 @@ pub const Registry = struct {
         for (&self.slots) |*slot| {
             if (slot.state.load(.acquire) != .active) continue;
             const agent = if (slot.agent) |*value| value else continue;
-            if (agent.depth != depth) continue;
+            if (agent.identity.depth != depth) continue;
             agent.cancelAndWait();
             slot.state.store(.complete, .release);
-            self.stampFinished(slot);
-            self.accountUsage(slot);
-            slot.event.set(self.io);
+            self.markFinished(slot);
         }
     }
 
@@ -495,17 +483,6 @@ pub const Registry = struct {
         };
     }
 };
-
-fn usageDifference(value: sdk.Usage, previous: sdk.Usage) sdk.Usage {
-    return .{
-        .input_tokens = value.input_tokens -| previous.input_tokens,
-        .output_tokens = value.output_tokens -| previous.output_tokens,
-        .total_tokens = value.total_tokens -| previous.total_tokens,
-        .reasoning_tokens = value.reasoning_tokens -| previous.reasoning_tokens,
-        .cache_read_tokens = value.cache_read_tokens -| previous.cache_read_tokens,
-        .cache_write_tokens = value.cache_write_tokens -| previous.cache_write_tokens,
-    };
-}
 
 test "reap fires once per run for a finished retained agent" {
     const Fixture = struct {

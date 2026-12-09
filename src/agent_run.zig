@@ -109,10 +109,6 @@ pub const RunTask = struct {
     future: ?std.Io.Future(void) = null,
     model: sdk.LanguageModel,
     options: sdk.GenerateOptions,
-    checkpoint_hook: ?*const fn (?*anyopaque, []const sdk.Message) void = null,
-    checkpoint_hook_ctx: ?*anyopaque = null,
-    tool_call_hook: ?*const fn (?*anyopaque, sdk.options.ToolCallInfo) void = null,
-    tool_call_hook_ctx: ?*anyopaque = null,
     result: ?*sdk.TextResult = null,
     checkpoint_arena: std.heap.ArenaAllocator,
     checkpoint: ?[]const sdk.Message = null,
@@ -179,17 +175,15 @@ pub const RunTask = struct {
     pub fn takeMessages(self: *RunTask) ?OwnedMessages {
         self.wait();
         const result = self.result orelse return null;
-        const messages = OwnedMessages.clone(self.alloc, result.messages) catch {
-            self.failure = error.OutOfMemory;
+        defer {
             result.deinit(self.alloc);
             self.alloc.destroy(result);
             self.result = null;
+        }
+        return OwnedMessages.clone(self.alloc, result.messages) catch {
+            self.failure = error.OutOfMemory;
             return null;
         };
-        result.deinit(self.alloc);
-        self.alloc.destroy(result);
-        self.result = null;
-        return messages;
     }
 
     pub fn takeCheckpoint(self: *RunTask) ?OwnedMessages {
@@ -216,18 +210,12 @@ pub const RunTask = struct {
         options.hooks.on_response_ctx = self;
         options.hooks.on_step_finish = onStep;
         options.hooks.on_step_finish_ctx = self;
-        self.tool_call_hook = options.hooks.on_tool_call;
-        self.tool_call_hook_ctx = options.hooks.on_tool_call_ctx;
         options.hooks.on_tool_call = onToolDone;
         options.hooks.on_tool_call_ctx = self;
         options.hooks.on_provider_error = onProviderError;
         options.hooks.on_provider_error_ctx = self;
-        const checkpoint_hook = options.hooks.on_checkpoint;
-        const checkpoint_hook_ctx = options.hooks.on_checkpoint_ctx;
         options.hooks.on_checkpoint = onCheckpoint;
         options.hooks.on_checkpoint_ctx = self;
-        self.checkpoint_hook = checkpoint_hook;
-        self.checkpoint_hook_ctx = checkpoint_hook_ctx;
         var result = sdk.streamText(self.alloc, self.io, self.model, options) catch |err| {
             self.failure = err;
             if (!builtin.is_test) log.warn("stream failed: {s}", .{@errorName(err)});
@@ -275,7 +263,7 @@ pub const RunTask = struct {
 
     fn onToolDone(ctx: ?*anyopaque, info: sdk.options.ToolCallInfo) void {
         const self: *RunTask = @ptrCast(@alignCast(ctx.?));
-        if (self.tool_call_hook) |hook| hook(self.tool_call_hook_ctx, info);
+        if (self.options.hooks.on_tool_call) |hook| hook(self.options.hooks.on_tool_call_ctx, info);
         self.queue.append(.{ .tool_done = .{
             .tool_call_id = info.tool_call_id,
             .is_error = info.is_error,
@@ -288,7 +276,7 @@ pub const RunTask = struct {
         const self: *RunTask = @ptrCast(@alignCast(ctx.?));
         if (self.options.hooks.on_response) |hook| hook(self.options.hooks.on_response_ctx, info);
         if (info.err != null) return;
-        const context_tokens = info.usage.input_tokens + info.usage.cache_read_tokens + info.usage.cache_write_tokens;
+        const context_tokens = info.usage.contextTokens();
         if (context_tokens > 0) {
             self.provider_context_tokens = context_tokens;
             self.provider_context_estimate = self.request_estimate;
@@ -340,7 +328,7 @@ pub const RunTask = struct {
 
     fn onCheckpoint(ctx: ?*anyopaque, messages: []const sdk.Message) void {
         const self: *RunTask = @ptrCast(@alignCast(ctx.?));
-        if (self.checkpoint_hook) |hook| hook(self.checkpoint_hook_ctx, messages);
+        if (self.options.hooks.on_checkpoint) |hook| hook(self.options.hooks.on_checkpoint_ctx, messages);
         _ = self.checkpoint_arena.reset(.free_all);
         const cloned = cloneMessages(self.checkpoint_arena.allocator(), messages) catch {
             self.checkpoint = null;
@@ -495,7 +483,7 @@ fn clonePart(alloc: std.mem.Allocator, value: sdk.Part) !sdk.Part {
     };
 }
 
-fn cloneTools(alloc: std.mem.Allocator, values: []const sdk.Tool) ![]const sdk.Tool {
+pub fn cloneTools(alloc: std.mem.Allocator, values: []const sdk.Tool) ![]const sdk.Tool {
     const cloned = try alloc.alloc(sdk.Tool, values.len);
     for (values, 0..) |value, i| cloned[i] = .{
         .name = try alloc.dupe(u8, value.name),

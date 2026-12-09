@@ -225,7 +225,7 @@ fn download(
             else => continue,
         };
         const status = parseHttpStatus(res.stderr);
-        const timed_out = res.ty == .timeout;
+        const timed_out = res.termination == .timeout;
         const truncated = res.stdout_truncated;
 
         if (timed_out or truncated) {
@@ -239,7 +239,7 @@ fn download(
             return error.DownloadFailed;
         }
 
-        if (res.ty == .success and res.stdout.len > 0) {
+        if (res.termination.succeeded() and res.stdout.len > 0) {
             gpa.free(res.stderr);
             failure.* = null;
             return res.stdout;
@@ -257,7 +257,7 @@ fn classifyFailure(status: ?u16, res: exec.CmdResult) DownloadFailure {
         if (code == 502 or code == 503 or code == 504) return .{ .gateway = code };
         if (code < 200 or code >= 300) return .{ .http = code };
     }
-    if (res.exit_code) |code| {
+    if (res.termination.exitCode()) |code| {
         if (code == 0) return .empty;
         return .{ .transport = code };
     }

@@ -71,15 +71,15 @@ const Args = struct {
 };
 
 fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
-    const args = r.parseArgs(Args, ctx, call) orelse return r.errResult(call, "invalid JSON arguments: expected {questions: [{header, question, options: [{label, description?}], multi_select?}]}");
+    const args = r.parseArgs(Args, ctx, call) orelse return r.errResult("invalid JSON arguments: expected {questions: [{header, question, options: [{label, description?}], multi_select?}]}");
 
     if (ask_session.validate(args.questions)) |violation| {
         const rule = ask_session.formatViolation(ctx.alloc, violation) catch
-            return r.errResult(call, "out of memory");
-        return r.errResult(call, rule);
+            return r.errResult("out of memory");
+        return r.errResult(rule);
     }
 
-    const app: *r.r.app.App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     var sgr_buf: [r.STATUS_BUF]u8 = undefined;
     var w = r.tui.AnsiWriter.init(&sgr_buf);
 
@@ -97,9 +97,9 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
         .answers => |answers| {
             defer answers.deinit();
             const text = ask_session.formatResult(ctx.alloc, args.questions, answers.slice()) catch
-                return r.errResult(call, "out of memory");
-            return r.okResult(call, text);
+                return r.errResult("out of memory");
+            return r.okResult(text);
         },
-        else => return r.errResult(call, "ask canceled"),
+        else => return r.errResult("ask canceled"),
     }
 }

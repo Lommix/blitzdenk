@@ -46,7 +46,7 @@ fn renderPermField(app: *App, arena: std.mem.Allocator, area: r.tui.Rect, buf: *
         .prompt_style = .{ .fg = app.theme.text },
         .text = composer.fieldTextStyle(app),
     }, buf);
-    if (app.screenshot_buf != null) {
+    if (app.screenshot != null) {
         buf.setString(area.x +| area.width -| 6, area.y, "[IMG]", .{ .fg = app.theme.ok });
     }
 }

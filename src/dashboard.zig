@@ -21,7 +21,7 @@ var startup_ms: ?i64 = null;
 
 fn startupMs(io: std.Io) i64 {
     if (startup_ms == null) {
-        const now_ns: i128 = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+        const now_ns = r.util.nowNs(io, .awake);
         startup_ms = @intCast(@divTrunc(now_ns - start_ns, std.time.ns_per_ms));
     }
     return startup_ms.?;
@@ -178,18 +178,22 @@ pub fn build_info(app: *r.app.App, out: *std.ArrayList(r.tui.Line)) !void {
     var last_idx: ?usize = null;
     var name_w: usize = 0;
     var model_w: usize = 0;
-    for (0..app.context_factory.agent_counter) |agent_idx| {
-        const ag_type: r.ContextFactory.AgentType = @fromBackingInt(@intCast(agent_idx));
-        const def = app.context_factory.agents.get(ag_type) orelse continue;
+    var agents_it = app.context_factory.registeredAgents();
+    while (agents_it.next()) |entry| {
+        const ag_type = entry.agent_type;
+        const agent_idx: usize = @backingInt(ag_type);
+        const def = entry.def;
         const model_name = app.context_factory.agentModelName(&app.config, ag_type) orelse continue;
         last_idx = agent_idx;
         name_w = @max(name_w, strWidth(def.name));
         model_w = @max(model_w, strWidth(model_name));
     }
 
-    for (0..app.context_factory.agent_counter) |agent_idx| {
-        const ag_type: r.ContextFactory.AgentType = @fromBackingInt(@intCast(agent_idx));
-        const def = app.context_factory.agents.get(ag_type) orelse continue;
+    agents_it = app.context_factory.registeredAgents();
+    while (agents_it.next()) |entry| {
+        const ag_type = entry.agent_type;
+        const agent_idx: usize = @backingInt(ag_type);
+        const def = entry.def;
         const model_name = app.context_factory.agentModelName(&app.config, ag_type) orelse continue;
         const effort = app.context_factory.agentEffort(ag_type) orelse continue;
 

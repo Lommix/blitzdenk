@@ -110,28 +110,28 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
     const alloc = ctx.alloc;
     r.setToolStatusPrint(ctx, call, "patch", .{});
 
-    const args = r.parseArgs(Args, ctx, call) orelse return r.errResult(call,
+    const args = r.parseArgs(Args, ctx, call) orelse return r.errResult(
         \\invalid JSON arguments, expected `{"patch": "..."}`
     );
 
-    if (args.patch.len == 0) return r.errResult(call, "patch is empty");
+    if (args.patch.len == 0) return r.errResult("patch is empty");
 
     // 1. Parse the patch.
     const parsed = parsePatch(alloc, args.patch) catch |err| {
         const msg = parseErrorMessage(alloc, err) catch "patch parse error";
-        return r.errResult(call, msg);
+        return r.errResult(msg);
     };
     const patch = parsed.value;
 
     if (patch.commands.len == 0) {
-        return r.errResult(call, "patch contains no file operations");
+        return r.errResult("patch contains no file operations");
     }
 
     // 2. Preview every command. Nothing is written here, so any failure aborts
     // the whole patch with no partial changes.
     r.file_mutex.lock(ctx.io) catch {
-        if (ctx.isCanceled()) return r.errResult(call, "canceled while waiting for the file lock");
-        return r.errResult(call, "failed to lock file");
+        if (ctx.isCanceled()) return r.errResult("canceled while waiting for the file lock");
+        return r.errResult("failed to lock file");
     };
     defer r.file_mutex.unlock(ctx.io);
 
@@ -149,11 +149,11 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
     var applied: usize = 0;
 
     for (patch.commands, 0..) |cmd, ci| {
-        if (ctx.isCanceled()) return r.errResult(call, "canceled");
+        if (ctx.isCanceled()) return r.errResult("canceled");
 
         const cmd_path = commandPath(cmd);
         const resolved = std.fs.path.resolve(alloc, &.{ ctx.base.cwd, cmd_path }) catch
-            return r.errResult(call, "failed to resolve path");
+            return r.errResult("failed to resolve path");
 
         if (cmd == .file_add) {
             const exists = if (std.Io.Dir.cwd().access(ctx.io, resolved, .{})) true else |_| false;
@@ -163,7 +163,7 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
                     "Cannot add file {s}: it already exists. Use *** Update File: to modify an existing file, or *** Delete File: it first to replace it.",
                     .{cmd_path},
                 ) catch "cannot add existing file";
-                return r.errResult(call, msg);
+                return r.errResult(msg);
             }
         }
 
@@ -174,10 +174,10 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
             const msg = std.fmt.allocPrint(alloc, "cannot preview {s} (cmd #{d}): {s}", .{
                 cmd_path, ci, detail,
             }) catch "preview failed";
-            return r.errResult(call, msg);
+            return r.errResult(msg);
         };
-        previews.append(alloc, preview) catch return r.errResult(call, "out of memory");
-        abs_paths.append(alloc, resolved) catch return r.errResult(call, "out of memory");
+        previews.append(alloc, preview) catch return r.errResult("out of memory");
+        abs_paths.append(alloc, resolved) catch return r.errResult("out of memory");
     }
 
     // 3. Request permission for every command before touching disk.
@@ -187,15 +187,15 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
             .after = p.after orelse "",
             .path = commandPath(cmd),
         } });
-        if (r.permissionDenied(ctx, call, decision, "patch", "patch")) |res| return res;
+        if (r.permissionDenied(ctx, decision, "patch", "patch")) |res| return res;
     }
 
     // 4. Apply every command.
     for (patch.commands, abs_paths.items, 0..) |cmd, resolved, ci| {
-        if (ctx.isCanceled()) return r.errResult(call, "canceled");
+        if (ctx.isCanceled()) return r.errResult("canceled");
 
         const abs_cmd = withResolvedPath(alloc, ctx.base.cwd, cmd, resolved) catch
-            return r.errResult(call, "failed to resolve path");
+            return r.errResult("failed to resolve path");
 
         var diag: ApplyDiagnostics = .{};
         executeCommand(ctx, abs_cmd, &diag) catch |err| {
@@ -205,7 +205,7 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
                 "patch apply failed at command #{d} ({s}): {s}",
                 .{ ci, diag.path, detail },
             ) catch "patch apply failed";
-            return r.errResult(call, msg);
+            return r.errResult(msg);
         };
 
         r.markConfigTouched(ctx, resolved);
@@ -220,7 +220,7 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
         }
     }
 
-    const app: *@import("../app.zig").App = @ptrCast(@alignCast(ctx.base.display.ctx.?));
+    const app = ctx.app();
     if (app.main_agent_id == ctx.base.self_id) {
         for (previews.items, patch.commands) |p, cmd| {
             app.queueDiffToHistory(.{
@@ -252,7 +252,7 @@ fn run(ctx: r.ToolContext, call: r.r.sdk.ToolCall) r.r.sdk.ToolOutput {
 
     const msg = std.fmt.allocPrint(alloc, "patch applied: {d} command(s)", .{applied}) catch
         "patch applied";
-    return r.okResult(call, msg);
+    return r.okResult(msg);
 }
 
 fn commandPath(cmd: PatchCommand) []const u8 {

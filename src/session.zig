@@ -309,14 +309,14 @@ pub fn bindJournal(a: *app.App) void {
 }
 
 fn restoreSubAgent(a: *app.App, entry: *const WireAgent, alloc: std.mem.Allocator) !void {
-    if (entry.type_idx > std.math.maxInt(u6)) return error.UnknownAgentType;
-    const model_config = switch (a.context_factory.buildAgentApiConfig(@fromBackingInt(@intCast(@as(u6, @intCast(entry.type_idx)))), &a.config, a.exec_pool.env)) {
+    const agent_type = r.ContextFactory.AgentType.fromLuaInt(entry.type_idx) catch return error.UnknownAgentType;
+    const model_config = switch (a.context_factory.buildAgentApiConfig(agent_type, &a.config, a.exec_pool.env)) {
         .config => |config| config,
         .diagnostic => return error.InvalidProviderConfiguration,
     };
     const id = r.AgentId.unpack(entry.id);
     const agent = try a.registry.restoreAt(id, model_config, .{ .identity = .{
-        .type_idx = entry.type_idx,
+        .agent_type = agent_type,
         .name = entry.name,
         .task_description = entry.task_description,
         .parent = entry.parent,
@@ -437,7 +437,7 @@ const SessionTestRig = struct {
         };
         const id = self.registry.reserve(parent) orelse return error.RegistryFull;
         const agent = try self.registry.activate(id, model_config, .{ .identity = .{
-            .type_idx = @backingInt(r.ContextFactory.AgentType.general),
+            .agent_type = .general,
             .name = name,
             .task_description = task,
             .parent = if (parent) |p| p.pack() else null,
@@ -516,12 +516,12 @@ test "retained agents and display survive journal replay with stable ids" {
 
     try testing.expectEqual(child_id.generation, resumed.registry.slots[child_id.index].generation);
     const child = resumed.registry.get(child_id).?;
-    try testing.expectEqualStrings("child", child.name);
-    try testing.expectEqualStrings("fix the bug", child.task_description);
-    try testing.expectEqual(main_id.pack(), child.parent.?);
-    try testing.expectEqual(child.parent, resumed.registry.slots[child_id.index].parent);
-    try testing.expectEqual(@as(u16, 1), child.depth);
-    try testing.expectEqualStrings(rig.a.cwd, child.cwd);
+    try testing.expectEqualStrings("child", child.identity.name);
+    try testing.expectEqualStrings("fix the bug", child.identity.task_description);
+    try testing.expectEqual(main_id.pack(), child.identity.parent.?);
+    try testing.expectEqual(child.identity.parent, resumed.registry.slots[child_id.index].parent);
+    try testing.expectEqual(@as(u16, 1), child.identity.depth);
+    try testing.expectEqualStrings(rig.a.cwd, child.identity.cwd);
     try testing.expect(!child.background);
     try testing.expectEqual(@as(usize, 2), child.history().len);
     try testing.expectEqualStrings("done fixing", child.history()[1].text());
@@ -533,7 +533,7 @@ test "retained agents and display survive journal replay with stable ids" {
 
     const bg = resumed.registry.get(bg_id).?;
     try testing.expect(bg.background);
-    try testing.expect(bg.parent == null);
+    try testing.expect(bg.identity.parent == null);
     try testing.expectEqualStrings("log stable", bg.history()[1].text());
 
     try testing.expectEqual(@as(usize, 1), resumed.a.timeline.items.len);
@@ -786,7 +786,7 @@ test "removed agents retain historical links without occupying restored slots" {
     try std.testing.expectEqual(first.?, retained.entries.get("call").?.child_ids.items[0]);
     const next = resumed.registry.reserve(null).?;
     defer resumed.registry.releaseReservation(next);
-    try std.testing.expect(next.pack() != first.?.pack());
+    try std.testing.expect(next != first.?);
 }
 
 test "tool spawns and manual links retain the visible call through nested and batched tools" {
@@ -831,7 +831,7 @@ test "tool spawns and manual links retain the visible call through nested and ba
             try vm.load(config_path);
             const parent = try rig.spawn("parent", "", null, false, &.{});
             const agent = rig.registry.get(parent).?;
-            try r.tools.context.install(agent, rig.a.toolBase(parent), try vm.getRegisteredTools(alloc));
+            try r.tools.context.install(agent, rig.a.toolBase(parent), try vm.getRegisteredTools(alloc), .idle);
             var ran = false;
             for (agent.tools) |tool| {
                 if (!std.mem.eql(u8, tool.name, tool_name)) continue;
@@ -847,7 +847,7 @@ test "tool spawns and manual links retain the visible call through nested and ba
             for (rig.a.cmd_queue._data.items) |command| {
                 const spawned = command.spawn_agent.agent_id;
                 var found = false;
-                for (children) |child| if (child.pack() == spawned.pack()) {
+                for (children) |child| if (child == spawned) {
                     found = true;
                     break;
                 };

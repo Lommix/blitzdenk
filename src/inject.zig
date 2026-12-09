@@ -15,7 +15,7 @@ pub const LuaInjectHook = struct {
     pub fn allows(self: *const LuaInjectHook, main_id: ?r.AgentId, agent_id: r.AgentId) bool {
         if (!self.main_only) return true;
         const main = main_id orelse return false;
-        return main.pack() == agent_id.pack();
+        return main == agent_id;
     }
 };
 
@@ -39,7 +39,7 @@ pub const InjectionsHooks = struct {
     };
 
     pub fn build(app: *r.app.App, agent: *r.agent.Agent) !?[]const u8 {
-        if (agent.clean) return null;
+        if (agent.identity.clean) return null;
 
         const alloc = agent.step_arena.allocator();
 
@@ -66,7 +66,7 @@ pub const InjectionsHooks = struct {
         if (app.lua_inject_hooks_enabled.load(.acquire)) {
             if (app.registry.idForAgent(agent)) |agent_id| {
                 var hook_w = std.Io.Writer.Allocating.init(alloc);
-                app.lua_vm.emitInjectHooks(&hook_w.writer, agent_id, agent.type_idx, if (agent.task) |*t| &t.cancellation else null, &agent.lua_hook_digests, agent.alloc);
+                app.lua_vm.emitInjectHooks(&hook_w.writer, agent_id, agent.identity.agent_type, if (agent.task) |*t| &t.cancellation else null, &agent.lua_hook_digests, agent.alloc);
                 const hook_res = try hook_w.toOwnedSlice();
                 defer alloc.free(hook_res);
                 if (hook_res.len > 0) {
@@ -88,7 +88,7 @@ fn inject_cwd_information(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.Ag
     if (agent.flags.cwd_seen) return;
     agent.flags.cwd_seen = true;
 
-    const cwd = if (agent.cwd.len > 0) agent.cwd else app.cwd;
+    const cwd = if (agent.identity.cwd.len > 0) agent.identity.cwd else app.cwd;
     const os_name = switch (builtin.os.tag) {
         .linux => "Linux",
         .macos => "Darwin",
@@ -131,7 +131,7 @@ fn inject_agents_context(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.Age
     }
 
     if (!factory.flags.skip_local_context_file) {
-        const cwd = if (agent.cwd.len > 0) agent.cwd else app.cwd;
+        const cwd = if (agent.identity.cwd.len > 0) agent.identity.cwd else app.cwd;
         const path = std.fmt.allocPrint(alloc, "{s}/AGENTS.md", .{std.mem.trimEnd(u8, cwd, "/")}) catch return;
         if (readContextFile(app.io, alloc, path)) |file| {
             try w.print("<project_instructions>\n{s}", .{file.text});
@@ -157,11 +157,11 @@ const skill_guideline_line = "Summaries only. If the user names a skill, or the 
 const skill_replacement_line = "The available skill catalog changed. This complete catalog replaces every earlier available-skills list in this session.";
 
 fn inject_available_skills(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.Agent) !void {
-    const def = app.context_factory.agentTypeAt(agent.type_idx) orelse return;
+    const def = app.context_factory.agentDef(agent.identity.agent_type) orelse return;
     if (!agent.hasTool(r.tools.read.ReadTool.def.name)) return;
     if (!def.skills.enabled) {
-        if (agent.skill_catalog_digest != null) {
-            try emitCatalog(w, "available_skills", 0, "", &agent.skill_catalog_digest, skill_replacement_line);
+        if (agent.catalog_digests.get(.skill) != null) {
+            try emitCatalog(w, "available_skills", 0, "", agent.catalog_digests.getPtr(.skill), skill_replacement_line);
         }
         return;
     }
@@ -185,7 +185,7 @@ fn inject_available_skills(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.A
     const serialized = try rows.toOwnedSlice();
     defer alloc.free(serialized);
 
-    try emitCatalog(w, "available_skills", count, serialized, &agent.skill_catalog_digest, skill_replacement_line);
+    try emitCatalog(w, "available_skills", count, serialized, agent.catalog_digests.getPtr(.skill), skill_replacement_line);
 }
 
 fn inject_mcp_catalog(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.Agent) !void {
@@ -193,7 +193,7 @@ fn inject_mcp_catalog(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.Agent)
 
     const names = app.context_factory.availableMcpNames();
     if (names.len == 0) {
-        agent.mcp_catalog_digest = null;
+        agent.catalog_digests.set(.mcp, null);
         return;
     }
 
@@ -206,7 +206,7 @@ fn inject_mcp_catalog(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.Agent)
     const serialized = try rows.toOwnedSlice();
     defer alloc.free(serialized);
 
-    try emitCatalog(w, "available_mcp", names.len, serialized, &agent.mcp_catalog_digest, "");
+    try emitCatalog(w, "available_mcp", names.len, serialized, agent.catalog_digests.getPtr(.mcp), "");
 }
 
 pub fn emitCatalog(w: *std.Io.Writer, tag: []const u8, count: usize, serialized: []const u8, digest_slot: *?u64, replacement_line: []const u8) !void {
@@ -240,7 +240,7 @@ fn inject_capability_catalog(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent
         body = factory.capability_catalog_body;
         if (body.len == 0) return;
         digest = std.hash.Wyhash.hash(0, body);
-        if (agent.capability_catalog_digest) |last| {
+        if (agent.catalog_digests.get(.capability)) |last| {
             if (last == digest) return;
         }
         body = agent.step_arena.allocator().dupe(u8, body) catch "";
@@ -248,7 +248,7 @@ fn inject_capability_catalog(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent
     if (body.len == 0) return;
 
     try w.writeAll(body);
-    agent.capability_catalog_digest = digest;
+    agent.catalog_digests.set(.capability, digest);
 }
 
 fn inject_lua_reload_notice(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.Agent) !void {

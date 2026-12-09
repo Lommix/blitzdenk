@@ -67,9 +67,7 @@ pub const Command = union(enum) {
     spawn_agent: SpawnArgs,
     queue_agent_message: QueuedMessageArgs,
     set_agent_task: SetAgentTaskArgs,
-    scroll_to: usize,
-    scroll_up: usize,
-    scroll_down: usize,
+    scroll: Scroll,
     completion_next,
     completion_prev,
     completion_accept,
@@ -86,6 +84,8 @@ pub const Command = union(enum) {
     add_tool: AddToolArgs,
     // -------------------------------------------
 
+    pub const Scroll = union(enum) { to: usize, up: usize, down: usize };
+
     pub const AddToolArgs = struct {
         agent_type: r.ContextFactory.AgentType,
         tool_names: []const []const u8,
@@ -100,7 +100,7 @@ pub const Command = union(enum) {
         parent_id: ?r.AgentId = null,
         agent_id: r.AgentId,
         prompt: []const r.sdk.Part,
-        agent_type: u8 = @backingInt(r.ContextFactory.AgentType.general),
+        agent_type: r.ContextFactory.AgentType = .general,
         timeline_entry: ?TimelineEntry = null,
         cwd: []const u8 = "",
         background: bool = false,
@@ -139,20 +139,12 @@ pub const Command = union(enum) {
             },
             .cancel => {
                 const main_id = app.main_agent_id;
+                const main_agent = if (main_id) |id| app.registry.get(id) else null;
+                const checkpoint_start = if (main_agent) |agent| agent.history().len else null;
                 var main_active = false;
-                if (main_id) |id| {
-                    if (app.registry.get(id)) |agent| {
-                        main_active = (app.registry.state(id) orelse .complete) == .active and agent.isBusy() and agent.status != .canceled;
-                    }
-                }
-                const checkpoint_start = if (main_id) |id|
-                    if (app.registry.get(id)) |agent| agent.history().len else null
-                else
-                    null;
-                if (main_id) |id| {
-                    if (app.registry.get(id)) |agent| {
-                        if (agent.status != .canceled) _ = app.event_bus.emit(app, .{ .agent_cancelled = id });
-                    }
+                if (main_agent) |agent| {
+                    main_active = app.registry.state(main_id.?) == .active and agent.isBusy() and agent.status != .canceled;
+                    if (agent.status != .canceled) _ = app.event_bus.emit(app, .{ .agent_cancelled = main_id.? });
                 }
                 if (main_active) {
                     app.cancelPermissions(main_id);
@@ -162,9 +154,7 @@ pub const Command = union(enum) {
                     app.registry.cancelAll();
                 }
                 app.dropStreamingPreview();
-                if (main_id) |id| {
-                    if (checkpoint_start) |start| try app.appendAgentHistory(id, start, app.sdk_run_rendered_steps);
-                }
+                if (checkpoint_start) |start| try app.appendAgentHistory(main_id.?, start, app.sdk_run_rendered_steps);
                 app.sdk_run_rendered_steps = 0;
 
                 app.running = app.registry.countActive() > 0;
@@ -186,21 +176,22 @@ pub const Command = union(enum) {
                     try app.registry.retry(id, .{ .max_steps = std.math.maxInt(usize) });
                     _ = app.event_bus.emit(app, .{ .agent_started = .{ .id = id, .fresh = false } });
                     app.running = true;
-                    app.view.auto_scroll = true;
-                    app.view.scroll_offset = 0;
+                    app.view.followLatest();
                 }
             },
-            .scroll_up => |delta| {
-                app.view.auto_scroll = false;
-                app.view.scroll_offset +|= delta;
-            },
-            .scroll_to => |val| {
-                app.view.scroll_offset = val;
-                app.view.auto_scroll = false;
-            },
-            .scroll_down => |delta| {
-                app.view.scroll_offset -|= delta;
-                if (app.view.scroll_offset == 0) app.view.auto_scroll = true;
+            .scroll => |scroll| switch (scroll) {
+                .to => |offset| {
+                    app.view.scroll_offset = offset;
+                    app.view.auto_scroll = false;
+                },
+                .up => |delta| {
+                    app.view.scroll_offset +|= delta;
+                    app.view.auto_scroll = false;
+                },
+                .down => |delta| {
+                    app.view.scroll_offset -|= delta;
+                    if (app.view.scroll_offset == 0) app.view.auto_scroll = true;
+                },
             },
             .completion_next => app.handleCompletion(.next),
             .completion_prev => app.handleCompletion(.prev),
@@ -211,20 +202,17 @@ pub const Command = union(enum) {
             .history_next => _ = app.historyDown(),
             .queue_agent_message => |arg| {
                 const parts = try r.util.deepClone(@TypeOf(arg.parts), arg.parts, alloc);
-                const timeline_entry = if (arg.timeline_entry) |en| try r.util.deepClone(TimelineEntry, en, alloc) else null;
                 if (app.streaming_entry != null) try app.flushSdkPreview();
-                if (timeline_entry) |entry| try app.appendTimelineEntry(alloc, entry);
+                try appendClonedEntry(app, arg.timeline_entry);
                 const agent = app.registry.get(arg.agent_id) orelse return;
                 try agent.queueMessages(&.{.{ .role = .user, .content = parts }});
 
                 app.running = true;
-                app.view.auto_scroll = true;
-                app.view.scroll_offset = 0;
+                app.view.followLatest();
 
                 if (!agent.isBusy()) {
                     if (app.main_agent_id == arg.agent_id) app.sdk_run_rendered_steps = 0;
-                    try app.registry.run(arg.agent_id, .{ .max_steps = std.math.maxInt(usize) });
-                    _ = app.event_bus.emit(app, .{ .agent_started = .{ .id = arg.agent_id, .fresh = false } });
+                    try app.startRun(arg.agent_id, false);
                 }
             },
             .set_agent_task => |arg| {
@@ -272,7 +260,7 @@ pub const Command = union(enum) {
                     return;
                 }
                 const model_config = switch (app.context_factory.buildAgentApiConfig(
-                    @fromBackingInt(@intCast(arg.agent_type)),
+                    arg.agent_type,
                     &app.config,
                     app.exec_pool.env,
                 )) {
@@ -280,14 +268,10 @@ pub const Command = union(enum) {
                     .diagnostic => |diagnostic| {
                         app.registry.releaseReservation(arg.agent_id);
                         app.lua_vm.dropSpawnCallback(app.io, arg.agent_id.pack());
-                        if (arg.timeline_entry) |en| {
-                            const entry = try r.util.deepClone(TimelineEntry, en, alloc);
-                            try app.appendTimelineEntry(alloc, entry);
-                        }
+                        try appendClonedEntry(app, arg.timeline_entry);
                         showProviderOnboarding(app, diagnostic);
                         app.running = app.registry.countActive() > 0;
-                        app.view.auto_scroll = true;
-                        app.view.scroll_offset = 0;
+                        app.view.followLatest();
                         app.dirty = true;
                         return;
                     },
@@ -300,18 +284,13 @@ pub const Command = union(enum) {
                 else
                     app.registry.releaseReservation(arg.agent_id);
 
-                const cwd = if (arg.cwd.len > 0)
-                    arg.cwd
-                else if (arg.parent_id) |parent_id|
-                    if (app.registry.get(parent_id)) |parent| parent.cwd else app.cwd
-                else
-                    app.cwd;
+                const cwd = if (arg.cwd.len > 0) arg.cwd else app.spawnCwd(arg.parent_id);
                 const agent = try app.registry.activate(arg.agent_id, model_config, .{ .identity = .{
-                    .type_idx = arg.agent_type,
-                    .name = app.context_factory.agentName(@fromBackingInt(@intCast(arg.agent_type))),
+                    .agent_type = arg.agent_type,
+                    .name = app.context_factory.agentName(arg.agent_type),
                     .task_description = arg.task,
                     .parent = if (arg.parent_id) |id| id.pack() else null,
-                    .depth = if (arg.parent_id) |id| app.registry.get(id).?.depth + 1 else 0,
+                    .depth = if (arg.parent_id) |id| app.registry.get(id).?.identity.depth + 1 else 0,
                     .cwd = cwd,
                     .clean = arg.clean,
                 }, .context_limit = app.default_context_limit });
@@ -320,7 +299,7 @@ pub const Command = union(enum) {
                 try app.configureAgent(arg.agent_id, agent);
 
                 _ = app.event_bus.emit(app, .{
-                    .agent_created = .{ .id = arg.agent_id, .name = app.context_factory.agentName(@fromBackingInt(@intCast(arg.agent_type))), .depth = agent.depth },
+                    .agent_created = .{ .id = arg.agent_id, .name = app.context_factory.agentName(arg.agent_type), .depth = agent.identity.depth },
                 });
 
                 if (arg.parent_id == null and !arg.background) {
@@ -329,35 +308,25 @@ pub const Command = union(enum) {
                     app.registry.pin(arg.agent_id);
                 }
 
-                if (arg.timeline_entry) |en| {
-                    const entry = try r.util.deepClone(TimelineEntry, en, alloc);
-                    try app.appendTimelineEntry(alloc, entry);
-                }
+                try appendClonedEntry(app, arg.timeline_entry);
 
                 try agent.queueMessages(&.{.{ .role = .user, .content = arg.prompt }});
                 if (arg.parent_id == null and !arg.background) app.sdk_run_rendered_steps = 0;
-                try app.registry.run(arg.agent_id, .{ .max_steps = std.math.maxInt(usize) });
-                _ = app.event_bus.emit(app, .{ .agent_started = .{ .id = arg.agent_id, .fresh = true } });
+                try app.startRun(arg.agent_id, true);
                 app.running = true;
             },
             .push_notification => |msg| {
                 try app.notifications.append(app.gpa, app.nowMillis(), "{s}", .{msg});
             },
-            .push_timeline_entry => |en| {
-                const entry = try r.util.deepClone(TimelineEntry, en, alloc);
-                try app.appendTimelineEntry(alloc, entry);
-            },
+            .push_timeline_entry => |entry| try appendClonedEntry(app, entry),
             .custom => |arg| {
                 try arg.func(arg.ptr, app);
             },
             .attach_screenshot => |arg| {
-                _ = arg.media_type;
                 if (arg.data.len == 0) return;
-
-                const encoded_len = std.base64.standard.Encoder.calcSize(arg.data.len);
-                const encoded = try alloc.alloc(u8, encoded_len);
+                const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(arg.data.len));
                 _ = std.base64.standard.Encoder.encode(encoded, arg.data);
-                app.screenshot_buf = encoded;
+                app.screenshot = .{ .media_type = try alloc.dupe(u8, arg.media_type), .base64 = encoded };
                 app.dirty = true;
             },
             .add_tool => |arg| {
@@ -372,7 +341,7 @@ pub const Command = union(enum) {
                         if (agent.task != null) {
                             agent.markToolsDirty();
                         } else {
-                            try app.context_factory.refreshAgentTools(agent, app.toolBase(id));
+                            try app.context_factory.refreshAgentTools(agent, app.toolBase(id), .idle);
                         }
                     }
                 }
@@ -380,6 +349,11 @@ pub const Command = union(enum) {
         }
     }
 };
+
+fn appendClonedEntry(app: *App, entry: ?TimelineEntry) !void {
+    const alloc = app.sessionAlloc();
+    try app.appendTimelineEntry(alloc, try r.util.deepClone(TimelineEntry, entry orelse return, alloc));
+}
 
 fn showProviderOnboarding(app: *App, diagnostic: r.ContextFactory.AgentConfigDiagnostic) void {
     const config_path = "~/.config/blitzdenk/blitz.lua";
