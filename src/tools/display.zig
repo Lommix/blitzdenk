@@ -23,16 +23,36 @@ pub fn writeSpillFile(io: std.Io, alloc: std.mem.Allocator, tag: []const u8, con
 }
 
 pub fn capOutput(io: std.Io, alloc: std.mem.Allocator, tag: []const u8, output: []const u8) []const u8 {
-    if (!isOversized(output, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) return output;
-    const spill = writeSpillFile(io, alloc, tag, output);
-    defer if (spill) |path| alloc.free(path);
-    return truncateTail(alloc, output, spill) catch alloc.dupe(u8, CAP_MARKER) catch output;
+    return capValidUtf8(io, alloc, tag, output) catch output;
 }
 
-fn truncateTail(alloc: std.mem.Allocator, output: []const u8, spill_locator: ?[]const u8) ![]const u8 {
-    const notice_reserve = 512 + if (spill_locator) |path| path.len else 0;
+fn capValidUtf8(io: std.Io, alloc: std.mem.Allocator, tag: []const u8, output: []const u8) ![]const u8 {
+    if (isOversized(output, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) return capOversized(io, alloc, tag, output);
+    if (std.unicode.utf8ValidateSlice(output)) return output;
+    const sanitized = try std.fmt.allocPrint(alloc, "{f}", .{std.unicode.fmtUtf8(output)});
+    if (!isOversized(sanitized, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) return sanitized;
+    defer alloc.free(sanitized);
+    return capOversized(io, alloc, tag, sanitized);
+}
+
+fn capOversized(io: std.Io, alloc: std.mem.Allocator, tag: []const u8, output: []const u8) ![]const u8 {
+    const spill = writeSpillFile(io, alloc, tag, output);
+    defer if (spill) |path| alloc.free(path);
+    const notice_reserve = 512 + if (spill) |path| path.len else 0;
     const cut = collectLinesBack(output, MAX_DISPLAY_BYTES -| notice_reserve, MAX_DISPLAY_LINES -| 2);
-    const tail = output[cut.start..];
+
+    const with_tail = try formatTruncated(alloc, output, output[cut.start..], cut, spill);
+    if (!isOversized(with_tail, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) return with_tail;
+    alloc.free(with_tail);
+
+    const notice_only = try formatTruncated(alloc, output, "", cut, spill);
+    if (!isOversized(notice_only, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) return notice_only;
+    alloc.free(notice_only);
+
+    return alloc.dupe(u8, CAP_MARKER);
+}
+
+fn formatTruncated(alloc: std.mem.Allocator, output: []const u8, tail: []const u8, cut: TailCut, spill_locator: ?[]const u8) ![]const u8 {
     const kb = @divTrunc(MAX_DISPLAY_BYTES, 1024);
 
     var result: std.Io.Writer.Allocating = .init(alloc);
@@ -50,13 +70,7 @@ fn truncateTail(alloc: std.mem.Allocator, output: []const u8, spill_locator: ?[]
     try w.writeByte(')');
     if (spill_locator) |path| try w.print(". Full result saved at: {s} — call read with offset/limit to page through it.", .{path});
     try w.writeByte(']');
-
-    const text = try result.toOwnedSlice();
-    if (isOversized(text, MAX_DISPLAY_BYTES, MAX_DISPLAY_LINES)) {
-        alloc.free(text);
-        return error.NoSpaceLeft;
-    }
-    return text;
+    return result.toOwnedSlice();
 }
 
 /// Collect trailing lines from the end of `output`: the last `max_lines`
