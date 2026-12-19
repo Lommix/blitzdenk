@@ -1,11 +1,12 @@
-//! Tool group blocks: `GroupCall` rows with their run rails, the recursive
-//! sub-agent rail (`RailNode`), tool result lookup from agent history, and the
-//! inline images that hang under a call.
+//! Tool call blocks: the `CallBlock` every tool renders through, its run rail,
+//! the recursive sub-agent rail (`RailNode`), tool result lookup from agent
+//! history, and the inline images that hang under a call.
 const std = @import("std");
 const r = @import("../root.zig");
 const App = r.app.App;
 const text_utils = r.tui.text_utils;
 const blocks = @import("blocks.zig");
+const folds = @import("folds.zig");
 const timeline = @import("timeline.zig");
 
 fn appendToolImage(
@@ -70,29 +71,79 @@ pub const RunRail = enum {
     }
 };
 
-/// A call of a tool group block, with its rail when it sits under a run summary.
-pub const GroupCall = struct {
+pub const CallBlock = struct {
     call: r.app.TimelinePart.ToolCallEntry,
+    kind: blocks.RenderParagraphItem.Kind = .tool,
     rail: RunRail = .none,
+    entry: usize = 0,
+    closes_rail: bool = true,
 };
 
-pub fn appendToolGroup(
+pub fn appendCall(
     arena: std.mem.Allocator,
     out: *std.ArrayList(blocks.RenderParagraphItem),
     total: *usize,
     app: *App,
-    calls: *std.ArrayList(GroupCall),
+    block: CallBlock,
+    diffs: []const r.app.TimelinePart.DiffEntry,
     inner_w: u16,
     live: bool,
 ) !void {
-    if (calls.items.len == 0) return;
-    std.mem.reverse(GroupCall, calls.items);
-    var para = try buildToolGroupParagraph(app, arena, calls.items, inner_w);
-    if (live) para.kind.tool_group.live_calls = arena.dupe(GroupCall, calls.items) catch null;
-    try out.append(arena, para);
-    total.* += para.h;
-    blocks.collapsePadding(out, total);
-    calls.clearRetainingCapacity();
+    const call_id = block.call.call_id;
+    var head_block = block;
+    var n = diffs.len;
+    while (n > 0) {
+        n -= 1;
+        if (diffs[n].sourceOf(call_id) != .nested) continue;
+        var row = diffRow(app, block, diffs[n], n);
+        row.label = try displayPath(arena, app, diffs[n].path);
+        row.last = head_block.closes_rail;
+        head_block.closes_rail = false;
+        try folds.appendFolded(arena, out, total, app, try foldHead(arena, app, &.{}, row), row, inner_w);
+    }
+
+    var edited = false;
+    n = diffs.len;
+    while (n > 0) {
+        n -= 1;
+        if (diffs[n].sourceOf(call_id) != .direct) continue;
+        edited = true;
+        const row = diffRow(app, block, diffs[n], n);
+        const bold: @FieldType(r.tui.Style, "modifier") = .{ .bold = true };
+        const head = [_]r.tui.Span{
+            .{ .content = block.rail.head(), .style = .{ .fg = app.theme.muted } },
+            .{ .content = r.tui.icon.ok, .style = .{ .fg = app.theme.ok, .modifier = bold } },
+            .{ .content = " " },
+            .{ .content = block.call.tool_name, .style = .{ .fg = app.theme.text_hl, .modifier = bold } },
+            .{ .content = " " },
+            .{ .content = try displayPath(arena, app, diffs[n].path), .style = .{ .fg = app.theme.muted } },
+        };
+        try folds.appendFolded(arena, out, total, app, try foldHead(arena, app, &head, row), row, inner_w);
+    }
+    if (edited) return;
+
+    var head = try buildCallHead(app, arena, head_block, inner_w);
+    if (live) head.item.live_call = head_block;
+    try folds.appendFolded(arena, out, total, app, head.item, head.row, inner_w);
+}
+
+fn diffRow(app: *App, block: CallBlock, diff: r.app.TimelinePart.DiffEntry, index: usize) folds.Row {
+    return .{
+        .fold = app.view.folds.resolve(.{ .kind = .diff, .id = diff.call_id, .index = index }, block.entry, app.flags),
+        .body = .{ .diff = diff },
+        .rail = block.rail.cont(),
+    };
+}
+
+fn foldHead(arena: std.mem.Allocator, app: *App, spans: []const r.tui.Span, row: folds.Row) !blocks.RenderParagraphItem {
+    var p = r.tui.Paragraph{ .wrap = false, .padding = blocks.tool_padding, .style = .{ .bg = app.theme.bg } };
+    if (spans.len > 0) try p.appendLineSpan(arena, spans);
+    try folds.appendRow(arena, app.theme, &p, row);
+    return .{ .p = p, .kind = .tool };
+}
+
+fn displayPath(arena: std.mem.Allocator, app: *App, path: []const u8) ![]const u8 {
+    return if (app.cwd.len > 0) std.mem.replaceOwned(u8, arena, path, app.cwd, ".") else path;
 }
 
 fn appendRail(arena: std.mem.Allocator, out: *std.ArrayList(u8), prefix: []const bool, connector: []const u8) !void {
@@ -105,12 +156,17 @@ fn appendRail(arena: std.mem.Allocator, out: *std.ArrayList(u8), prefix: []const
     try out.append(arena, ' ');
 }
 
-pub fn buildToolGroupParagraph(
+const CallHead = struct {
+    item: blocks.RenderParagraphItem,
+    row: ?folds.Row,
+};
+
+pub fn buildCallHead(
     app: *App,
     arena: std.mem.Allocator,
-    calls: []const GroupCall,
+    block: CallBlock,
     inner_w: u16,
-) !blocks.RenderParagraphItem {
+) !CallHead {
     var p = r.tui.Paragraph{ .wrap = false };
     var images: std.ArrayList(blocks.ToolInlineImage) = .empty;
 
@@ -120,100 +176,106 @@ pub fn buildToolGroupParagraph(
     const statuses = app.tool_status_entries.lock(app.io);
     defer statuses.unlock();
 
-    for (calls) |group_call| {
-        const call = group_call.call;
-        const agent = app.registry.get(call.agent_id);
-        var line = r.tui.Line{};
-        // Calls under a run summary hang off its rail like sub-agent rows.
-        const rail_style: r.tui.Style = .{ .fg = app.theme.muted };
-        const head_rail = group_call.rail.head();
-        const cont_rail = group_call.rail.cont();
-        const child_prefix: []const bool = switch (group_call.rail) {
-            .none => &.{},
-            .mid => &.{true},
-            .last => &.{false},
-        };
-        if (head_rail.len > 0) try line.pushSpan(arena, .{ .content = head_rail, .style = rail_style });
+    const call = block.call;
+    const agent = app.registry.get(call.agent_id);
+    var line = r.tui.Line{};
+    // Calls under a run summary hang off its rail like sub-agent rows.
+    const rail_style: r.tui.Style = .{ .fg = app.theme.muted };
+    const head_rail = block.rail.head();
+    const cont_rail = block.rail.cont();
+    const child_prefix: []const bool = switch (block.rail) {
+        .none => &.{},
+        .mid => &.{true},
+        .last => &.{false},
+    };
+    if (head_rail.len > 0) try line.pushSpan(arena, .{ .content = head_rail, .style = rail_style });
 
-        const status = if (statuses.ptr.getAgent(call.agent_id)) |status_agent| status_agent.entries.getPtr(call.call_id) else null;
-        const history_result = if (agent) |value| findToolHistory(value, call.call_id) else null;
-        const status_image_url = if (status) |entry| if (entry.image_url.len > 0) entry.image_url else null else null;
-        const image_url = if (history_result) |value| value.image_url else status_image_url;
-        const live_result: ?r.sdk.ToolResult = if (history_result) |value| value.result else null;
-        const is_error = if (live_result) |result| result.is_error else if (status) |entry| entry.is_error else null;
-        if (is_error) |failed| {
-            if (failed) {
-                try line.pushSpan(arena, .{ .content = r.tui.icon.fail, .style = .{ .fg = app.theme.err, .modifier = .{ .bold = true } } });
-            } else {
-                try line.pushSpan(arena, .{ .content = r.tui.icon.ok, .style = .{ .fg = app.theme.ok, .modifier = .{ .bold = true } } });
-            }
+    const status = if (statuses.ptr.getAgent(call.agent_id)) |status_agent| status_agent.entries.getPtr(call.call_id) else null;
+    const history_result = if (agent) |value| findToolHistory(value, call.call_id) else null;
+    const status_image_url = if (status) |entry| if (entry.image_url.len > 0) entry.image_url else null else null;
+    const image_url = if (history_result) |value| value.image_url else status_image_url;
+    const live_result: ?r.sdk.ToolResult = if (history_result) |value| value.result else null;
+    const is_error = if (live_result) |result| result.is_error else if (status) |entry| entry.is_error else null;
+    if (is_error) |failed| {
+        if (failed) {
+            try line.pushSpan(arena, .{ .content = r.tui.icon.fail, .style = .{ .fg = app.theme.err, .modifier = .{ .bold = true } } });
         } else {
-            try line.pushSpan(arena, .{ .content = text_utils.spinnerDots(app.frame_count), .style = .{ .fg = app.theme.text } });
+            try line.pushSpan(arena, .{ .content = r.tui.icon.ok, .style = .{ .fg = app.theme.ok, .modifier = .{ .bold = true } } });
         }
+    } else {
+        try line.pushSpan(arena, .{ .content = text_utils.spinnerDots(app.frame_count), .style = .{ .fg = app.theme.text } });
+    }
 
-        try line.pushSpan(arena, .{ .content = " " });
-        if (status) |entry| {
-            if (entry.interrupted) try line.pushSpan(arena, .{ .content = "interrupted ", .style = .{ .fg = app.theme.err } });
-            if (entry.lines.items.len > 0) {
-                line.style = entry.lines.items[0].style;
-                for (entry.lines.items[0].spans.items) |span| try line.pushSpan(arena, span);
-            } else {
-                try line.pushSpan(arena, .{ .content = call.tool_name, .style = .{ .fg = app.theme.text_hl, .modifier = .{ .bold = true } } });
-            }
-
-            if (childCount(entry.*) == 1) {
-                if (onlyChildId(entry.*)) |only| try pushChildActivity(app, arena, &line, only);
-            }
+    try line.pushSpan(arena, .{ .content = " " });
+    if (status) |entry| {
+        if (entry.interrupted) try line.pushSpan(arena, .{ .content = "interrupted ", .style = .{ .fg = app.theme.err } });
+        if (entry.lines.items.len > 0) {
+            line.style = entry.lines.items[0].style;
+            for (entry.lines.items[0].spans.items) |span| try line.pushSpan(arena, span);
         } else {
             try line.pushSpan(arena, .{ .content = call.tool_name, .style = .{ .fg = app.theme.text_hl, .modifier = .{ .bold = true } } });
         }
-        try p.lines.append(arena, line);
 
-        if (status) |entry| {
-            if (entry.lines.items.len > 1) {
-                for (entry.lines.items[1..]) |status_line| {
-                    var extra = r.tui.Line{ .style = status_line.style };
-                    if (cont_rail.len > 0) try extra.pushSpan(arena, .{ .content = cont_rail, .style = rail_style });
-                    try extra.pushSpan(arena, .{ .content = "  " });
-                    for (status_line.spans.items) |span| try extra.pushSpan(arena, span);
-                    try p.lines.append(arena, extra);
-                }
-            }
-
-            try appendToolImage(app, arena, &p, &images, call.agent_id, call.call_id, image_url, cont_rail, rail_style, inner_w);
-
-            var rail_nodes: std.ArrayList(RailNode) = .empty;
-            try appendChildRailBlocks(arena, statuses.ptr, app.registry, .{ .fg = app.theme.muted }, entry, child_prefix, 0, &rail_nodes);
-
-            for (rail_nodes.items) |node| {
-                var nested = r.tui.Line{ .style = node.line.style };
-                const connector = node.connector();
-                var rail: std.ArrayList(u8) = .empty;
-                try appendRail(arena, &rail, node.prefix, connector);
-                try nested.pushSpan(arena, .{ .content = rail.items });
-                for (node.line.spans.items) |span| try nested.pushSpan(arena, span);
-                if (node.entry_start) {
-                    if (node.child_id) |node_child_id| try pushChildActivity(app, arena, &nested, node_child_id);
-                }
-                try p.lines.append(arena, nested);
-                if (node.image_call_id) |call_id| {
-                    var image_rail: std.ArrayList(u8) = .empty;
-                    try appendRail(arena, &image_rail, node.prefix, if (node.continues) r.tui.icon.box_v else " ");
-                    const node_history = if (app.registry.get(node.agent_id)) |node_agent| findToolHistory(node_agent, call_id) else null;
-                    const node_status_image_url = if (statuses.ptr.getAgent(node.agent_id)) |node_status_agent| if (node_status_agent.entries.getPtr(call_id)) |node_entry| if (node_entry.image_url.len > 0) node_entry.image_url else null else null else null;
-                    const node_image_url = if (node_history) |value| value.image_url else node_status_image_url;
-                    try appendToolImage(app, arena, &p, &images, node.agent_id, call_id, node_image_url, image_rail.items, node.line.style, inner_w);
-                }
-            }
-        } else {
-            try appendToolImage(app, arena, &p, &images, call.agent_id, call.call_id, image_url, cont_rail, rail_style, inner_w);
+        if (childCount(entry.*) == 1) {
+            if (onlyChildId(entry.*)) |only| try pushChildActivity(app, arena, &line, only);
         }
+    } else {
+        try line.pushSpan(arena, .{ .content = call.tool_name, .style = .{ .fg = app.theme.text_hl, .modifier = .{ .bold = true } } });
+    }
+    try p.lines.append(arena, line);
+
+    const result = if (status) |entry| std.mem.trimEnd(u8, entry.output, " \t\r\n") else "";
+    const row: ?folds.Row = if (result.len == 0) null else .{
+        .fold = app.view.folds.resolve(.{ .kind = .result, .id = call.call_id }, block.entry, app.flags),
+        .body = .{ .result = result },
+        .rail = cont_rail,
+        .last = block.closes_rail,
+    };
+
+    if (status) |entry| {
+        if (entry.lines.items.len > 1) {
+            for (entry.lines.items[1..]) |status_line| {
+                var extra = r.tui.Line{ .style = status_line.style };
+                if (cont_rail.len > 0) try extra.pushSpan(arena, .{ .content = cont_rail, .style = rail_style });
+                try extra.pushSpan(arena, .{ .content = "  " });
+                for (status_line.spans.items) |span| try extra.pushSpan(arena, span);
+                try p.lines.append(arena, extra);
+            }
+        }
+
+        try appendToolImage(app, arena, &p, &images, call.agent_id, call.call_id, image_url, cont_rail, rail_style, inner_w);
+
+        var rail_nodes: std.ArrayList(RailNode) = .empty;
+        try appendChildRailBlocks(arena, statuses.ptr, app.registry, .{ .fg = app.theme.muted }, entry, child_prefix, row != null or !block.closes_rail, 0, &rail_nodes);
+
+        for (rail_nodes.items) |node| {
+            var nested = r.tui.Line{ .style = node.line.style };
+            const connector = node.connector();
+            var rail: std.ArrayList(u8) = .empty;
+            try appendRail(arena, &rail, node.prefix, connector);
+            try nested.pushSpan(arena, .{ .content = rail.items });
+            for (node.line.spans.items) |span| try nested.pushSpan(arena, span);
+            if (node.entry_start) {
+                if (node.child_id) |node_child_id| try pushChildActivity(app, arena, &nested, node_child_id);
+            }
+            try p.lines.append(arena, nested);
+            if (node.image_call_id) |call_id| {
+                var image_rail: std.ArrayList(u8) = .empty;
+                try appendRail(arena, &image_rail, node.prefix, if (node.continues) r.tui.icon.box_v else " ");
+                const node_history = if (app.registry.get(node.agent_id)) |node_agent| findToolHistory(node_agent, call_id) else null;
+                const node_status_image_url = if (statuses.ptr.getAgent(node.agent_id)) |node_status_agent| if (node_status_agent.entries.getPtr(call_id)) |node_entry| if (node_entry.image_url.len > 0) node_entry.image_url else null else null else null;
+                const node_image_url = if (node_history) |value| value.image_url else node_status_image_url;
+                try appendToolImage(app, arena, &p, &images, node.agent_id, call_id, node_image_url, image_rail.items, node.line.style, inner_w);
+            }
+        }
+    } else {
+        try appendToolImage(app, arena, &p, &images, call.agent_id, call.call_id, image_url, cont_rail, rail_style, inner_w);
     }
 
+    if (row) |value| try folds.appendRow(arena, app.theme, &p, value);
     return .{
-        .h = p.totalHeightLong(inner_w),
-        .p = p,
-        .kind = .{ .tool_group = .{ .inline_images = images.items } },
+        .item = .{ .p = p, .kind = block.kind, .inline_images = images.items },
+        .row = row,
     };
 }
 
@@ -243,17 +305,18 @@ fn appendChildRailBlocks(
     muted_style: r.tui.Style,
     entry: *r.app.ToolStatusEntry,
     prefix: []const bool,
+    followed: bool,
     depth: u32,
     out: *std.ArrayList(RailNode),
 ) anyerror!void {
     if (depth >= rail_depth_cap) return;
     const children = entry.child_ids.items;
     if (children.len == 1) {
-        try walkAgentRail(arena, store, registry, muted_style, children[0], prefix, depth, out);
+        try walkAgentRail(arena, store, registry, muted_style, children[0], prefix, followed, depth, out);
         return;
     }
     for (children, 0..) |child, index| {
-        const continues = index + 1 < children.len;
+        const continues = followed or index + 1 < children.len;
         var anchor = r.tui.Line{};
         try anchor.pushSpan(arena, .{ .content = try railChildLabel(arena, store, registry, child), .style = muted_style });
         try out.append(arena, .{
@@ -265,7 +328,7 @@ fn appendChildRailBlocks(
             .continues = continues,
         });
         const child_prefix = try extendRailPrefix(arena, prefix, continues);
-        try walkAgentRail(arena, store, registry, muted_style, child, child_prefix, depth + 1, out);
+        try walkAgentRail(arena, store, registry, muted_style, child, child_prefix, false, depth + 1, out);
     }
 }
 
@@ -329,6 +392,7 @@ fn walkAgentRail(
     muted_style: r.tui.Style,
     agent_id: r.AgentId,
     prefix: []const bool,
+    followed: bool,
     depth: u32,
     out: *std.ArrayList(RailNode),
 ) !void {
@@ -360,7 +424,7 @@ fn walkAgentRail(
 
     for (visible.items, 0..) |candidate, vi| {
         const tool_entry = candidate.entry;
-        const continues = vi + 1 < visible.items.len;
+        const continues = followed or vi + 1 < visible.items.len;
         const child_prefix = try extendRailPrefix(arena, prefix, continues);
 
         for (tool_entry.lines.items, 0..) |entry_line, li| {
@@ -391,7 +455,7 @@ fn walkAgentRail(
                 .continues = continues,
             });
         }
-        try appendChildRailBlocks(arena, store, registry, muted_style, tool_entry, child_prefix, depth + 1, out);
+        try appendChildRailBlocks(arena, store, registry, muted_style, tool_entry, child_prefix, false, depth + 1, out);
     }
 }
 
@@ -470,16 +534,16 @@ test "tool images follow their calls, crop to the viewport, and follow recursive
         .state = .init(.ready),
     };
     try app.inline_images.entries.append(alloc, &image);
-    const calls = [_]GroupCall{
+    const calls = [_]CallBlock{
         .{ .call = .{ .agent_id = parent_id, .call_id = "screenshot", .tool_name = "browser_screenshot" } },
         .{ .call = .{ .agent_id = parent_id, .call_id = "next", .tool_name = "bash" } },
     };
-    const item = try buildToolGroupParagraph(&app, alloc, &calls, 40);
-    try std.testing.expectEqual(@as(usize, 1), item.kind.tool_group.inline_images.len);
-    try std.testing.expectEqual(@as(usize, 1), item.kind.tool_group.inline_images[0].row);
-    try std.testing.expectEqual(@as(usize, 8), item.h);
-    var stack = timeline.TimelineStack{ .total = item.h };
-    try stack.items.append(alloc, item);
+    var stack = timeline.TimelineStack{};
+    for ([_]CallBlock{ calls[1], calls[0] }) |call| try appendCall(alloc, &stack.items, &stack.total, &app, call, &.{}, 40, false);
+    const item = stack.items.items[1];
+    try std.testing.expectEqual(@as(usize, 1), item.inline_images.len);
+    try std.testing.expectEqual(@as(usize, 1), item.inline_images[0].row);
+    try std.testing.expectEqual(@as(usize, 8), stack.total);
     var buf = try r.tui.Buffer.init(gpa, .{ .width = 80, .height = 30 });
     defer buf.deinit();
     const area = r.tui.Rect{ .x = 10, .y = 3, .width = 40, .height = 20 };
@@ -528,12 +592,12 @@ test "tool images follow their calls, crop to the viewport, and follow recursive
         try entry.lines.append(alloc, try r.tui.Line.new(alloc, "{s}", .{call_id}, .{}));
         try grandchild.entries.put(alloc, call_id, entry);
     }
-    const launch = [_]GroupCall{.{ .call = .{ .agent_id = parent_id, .call_id = "launch", .tool_name = "start" } }};
-    const nested = try buildToolGroupParagraph(&app, alloc, &launch, 40);
-    try std.testing.expectEqual(@as(usize, 1), nested.kind.tool_group.inline_images.len);
-    try std.testing.expectEqual(@as(u16, 9), nested.kind.tool_group.inline_images[0].col);
-    stack = .{ .total = nested.h };
-    try stack.items.append(alloc, nested);
+    const launch = [_]CallBlock{.{ .call = .{ .agent_id = parent_id, .call_id = "launch", .tool_name = "start" } }};
+    const nested = (try buildCallHead(&app, alloc, launch[0], 40)).item;
+    try std.testing.expectEqual(@as(usize, 1), nested.inline_images.len);
+    try std.testing.expectEqual(@as(u16, 9), nested.inline_images[0].col);
+    stack = .{};
+    try blocks.push(alloc, &stack.items, &stack.total, nested, 40);
     app.inline_placements.clearRetainingCapacity();
     buf.clear();
     timeline.renderTimelineStack(&app, stack, area, &buf);
@@ -545,19 +609,19 @@ test "tool images follow their calls, crop to the viewport, and follow recursive
     var after = r.app.ToolStatusEntry{};
     try after.lines.append(alloc, try r.tui.Line.new(alloc, "after3", .{}, .{}));
     try grandchild.entries.put(alloc, "after3", after);
-    const expired = try buildToolGroupParagraph(&app, alloc, &launch, 40);
-    try std.testing.expectEqual(@as(usize, 0), expired.kind.tool_group.inline_images.len);
-    stack = .{ .total = expired.h };
-    try stack.items.append(alloc, expired);
+    const expired = (try buildCallHead(&app, alloc, launch[0], 40)).item;
+    try std.testing.expectEqual(@as(usize, 0), expired.inline_images.len);
+    stack = .{};
+    try blocks.push(alloc, &stack.items, &stack.total, expired, 40);
     app.inline_placements.clearRetainingCapacity();
     timeline.renderTimelineStack(&app, stack, area, &buf);
     try std.testing.expectEqual(@as(usize, 0), app.inline_placements.items.len);
 
-    const narrow = try buildToolGroupParagraph(&app, alloc, &calls, 6);
-    try std.testing.expectEqual(@as(usize, 0), narrow.kind.tool_group.inline_images.len);
+    const narrow = (try buildCallHead(&app, alloc, calls[0], 6)).item;
+    try std.testing.expectEqual(@as(usize, 0), narrow.inline_images.len);
     app.flags.inline_images = false;
-    const disabled = try buildToolGroupParagraph(&app, alloc, &calls, 40);
-    try std.testing.expectEqual(@as(usize, 0), disabled.kind.tool_group.inline_images.len);
+    const disabled = (try buildCallHead(&app, alloc, calls[0], 40)).item;
+    try std.testing.expectEqual(@as(usize, 0), disabled.inline_images.len);
 }
 
 test "empty anchored tool entries carry their image call id" {
@@ -576,7 +640,7 @@ test "empty anchored tool entries carry their image call id" {
     try parent.entries.put(arena.allocator(), "empty-image", entry);
 
     var nodes: std.ArrayList(RailNode) = .empty;
-    try walkAgentRail(arena.allocator(), &statuses, &registry, .{}, parent_id, &.{}, 0, &nodes);
+    try walkAgentRail(arena.allocator(), &statuses, &registry, .{}, parent_id, &.{}, false, 0, &nodes);
     try std.testing.expectEqual(@as(usize, 1), nodes.items.len);
     try std.testing.expectEqualStrings("empty-image", nodes.items[0].image_call_id.?);
 }
@@ -595,7 +659,7 @@ test "finished image-only tool entries stay in the recursive rail" {
     try agent.entries.put(arena.allocator(), "image-only", entry);
 
     var nodes: std.ArrayList(RailNode) = .empty;
-    try walkAgentRail(arena.allocator(), &statuses, &registry, .{}, agent_id, &.{}, 0, &nodes);
+    try walkAgentRail(arena.allocator(), &statuses, &registry, .{}, agent_id, &.{}, false, 0, &nodes);
     try std.testing.expectEqual(@as(usize, 1), nodes.items.len);
     try std.testing.expectEqualStrings("image-only", nodes.items[0].image_call_id.?);
 }
@@ -627,8 +691,8 @@ test "archived tool status rehydrates an evicted image source" {
     const source = "data:image/png;base64,source";
     try app.markToolImageUrl(agent_id, call_id, source);
     try app.setToolStatus(agent_id, call_id, "");
-    const calls = [_]GroupCall{.{ .call = .{ .agent_id = agent_id, .call_id = call_id, .tool_name = "screenshot" } }};
-    _ = try buildToolGroupParagraph(&app, arena.allocator(), &calls, 40);
+    const calls = [_]CallBlock{.{ .call = .{ .agent_id = agent_id, .call_id = call_id, .tool_name = "screenshot" } }};
+    _ = try buildCallHead(&app, arena.allocator(), calls[0], 40);
 
     const entry = app.inline_images.find(agent_id, call_id) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(source, entry.data_url);
@@ -681,8 +745,8 @@ test "sibling agent rails preserve ancestry through multiline tools images and e
         .state = .init(.ready),
     };
     try app.inline_images.entries.append(alloc, &image);
-    const calls = [_]GroupCall{.{ .call = .{ .agent_id = parent, .call_id = "launch", .tool_name = "codemode" } }};
-    const item = try buildToolGroupParagraph(&app, alloc, &calls, 80);
+    const calls = [_]CallBlock{.{ .call = .{ .agent_id = parent, .call_id = "launch", .tool_name = "codemode" } }};
+    const item = (try buildCallHead(&app, alloc, calls[0], 80)).item;
     const expected = [_][]const u8{
         " ├ alpha",
         " │ ├ first",
@@ -706,15 +770,15 @@ test "sibling agent rails preserve ancestry through multiline tools images and e
         for (line.spans.items) |span| try actual.appendSlice(alloc, span.content);
         try std.testing.expectEqualStrings(wanted, actual.items);
     }
-    try std.testing.expectEqual(@as(usize, 1), item.kind.tool_group.inline_images.len);
-    try std.testing.expectEqual(@as(usize, 9), item.kind.tool_group.inline_images[0].row);
-    try std.testing.expectEqual(@as(u16, 9), item.kind.tool_group.inline_images[0].col);
+    try std.testing.expectEqual(@as(usize, 1), item.inline_images.len);
+    try std.testing.expectEqual(@as(usize, 9), item.inline_images[0].row);
+    try std.testing.expectEqual(@as(u16, 9), item.inline_images[0].col);
     try std.testing.expect(!timeline.callChildrenReady(&app, calls[0].call, false));
     try std.testing.expect(!timeline.callChildrenReady(&app, calls[0].call, true));
     for (children) |child| registry.releaseReservation(child);
     registry.releaseReservation(grandchild);
     try std.testing.expect(timeline.callChildrenReady(&app, calls[0].call, false));
     try std.testing.expect(timeline.callChildrenReady(&app, calls[0].call, true));
-    const restored = try buildToolGroupParagraph(&app, alloc, &calls, 80);
+    const restored = (try buildCallHead(&app, alloc, calls[0], 80)).item;
     try std.testing.expectEqual(item.p.lines.items.len, restored.p.lines.items.len);
 }

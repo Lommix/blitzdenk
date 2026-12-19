@@ -84,6 +84,18 @@ pub fn optionBit(index: usize) u8 {
     return @as(u8, 1) << @intCast(index);
 }
 
+const approval_options = [_]Option{ .{ .label = "yes" }, .{ .label = "no" } };
+const approval_yes = 0;
+
+pub fn approvalQuestion(header: []const u8, question: []const u8) Question {
+    return .{ .header = header, .question = question, .options = &approval_options };
+}
+
+pub fn approvalState(answer: Answer) State {
+    if (answer.message.len > 0) return .{ .message = answer.message };
+    return if (answer.mask == optionBit(approval_yes)) .approved else .denied;
+}
+
 /// One ask request: up to `MAX_QUESTIONS` questions.
 pub const AskPayload = struct {
     questions: []const Question,

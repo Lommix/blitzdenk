@@ -16,6 +16,7 @@ pub const ProviderError = struct {
 pub const ToolResultEvent = struct {
     tool_call_id: []const u8,
     is_error: bool,
+    output: []const u8 = "",
     image_url: []const u8 = "",
 };
 
@@ -267,6 +268,7 @@ pub const RunTask = struct {
         self.queue.append(.{ .tool_done = .{
             .tool_call_id = info.tool_call_id,
             .is_error = info.is_error,
+            .output = info.output,
         } }) catch |err| {
             log.err("dropped tool done event id={s} name={s}: {s}", .{ info.tool_call_id, info.tool_name, @errorName(err) });
         };
@@ -378,6 +380,7 @@ fn cloneEvent(alloc: std.mem.Allocator, event: Event) !Event {
         .tool_done => |value| .{ .tool_done = .{
             .tool_call_id = try alloc.dupe(u8, value.tool_call_id),
             .is_error = value.is_error,
+            .output = try alloc.dupe(u8, value.output),
         } },
         .step => |value| .{ .step = value },
         .provider_error => |value| .{ .provider_error = .{

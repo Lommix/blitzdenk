@@ -3,7 +3,6 @@
 const std = @import("std");
 const r = @import("../root.zig");
 const App = r.app.App;
-const text_utils = r.tui.text_utils;
 const composer = @import("composer.zig");
 const permission = @import("permission.zig");
 
@@ -21,19 +20,7 @@ pub fn inputHeight(app: *App, frame_alloc: std.mem.Allocator, main_area: r.tui.R
         .session_picker => |*picker| return @intCast(@min(6 + @max(picker.rows.len, 1), main_area.height -| 1)),
         .perm_select, .perm_message => {
             const field_rows = permission.permFieldRows(app, frame_alloc, composer.inputContentWidth(main_area.width) -| 2);
-            const extra = (field_rows orelse 1) -| 1;
-            if (app.active_permission) |entry| {
-                if (entry.payload == .ask) {
-                    return permission.askPermissionInputHeight(app, main_area.width, main_area.height, field_rows);
-                }
-                if (entry.payload == .call) {
-                    const rows = text_utils.wrappedRowCount(entry.payload.call.description, main_area.width -| 7);
-                    return @min(8 +| rows +| extra, main_area.height -| 1);
-                }
-                return @min(9 +| extra, main_area.height -| 1);
-            }
-            _ = app.active_selection orelse return 9;
-            return permission.askPermissionInputHeight(app, main_area.width, main_area.height, field_rows);
+            return permission.promptHeight(app, main_area.width, main_area.height, field_rows);
         },
     }
 }

@@ -291,6 +291,7 @@ pub fn applySaveState(a: *app.App, save: *const SaveState) !void {
         };
         guard.unlock();
     }
+    try restoreTimelineOutputs(a, save);
     a.main_agent_id = if (save.main_agent) |id| .unpack(id) else null;
     if (a.main_agent_id) |id| a.registry.pin(id);
     for (save.archived_agents) |entry| a.registry.addHistoricalUsage(entry.tokens.model, entry.tokens.usage);
@@ -345,6 +346,29 @@ fn setRestoredChat(agent: *r.agent.Agent, chat: []const WireMessage, alloc: std.
     const messages = try alloc.alloc(sdk.Message, chat.len);
     for (chat, messages) |wire, *message| message.* = try decodeMessage(alloc, wire);
     try agent.setMessages(messages);
+}
+
+fn restoreTimelineOutputs(a: *app.App, save: *const SaveState) !void {
+    var shown: std.StringHashMapUnmanaged(void) = .empty;
+    defer shown.deinit(a.gpa);
+    for (save.timeline) |entry| for (entry.parts) |part| {
+        if (part == .tool_call) try shown.put(a.gpa, part.tool_call.call_id, {});
+    };
+    if (save.main_metadata) |entry| {
+        try rememberWireOutputs(a, .unpack(entry.id), entry.chat, &shown);
+    } else if (save.main_agent) |id| {
+        try rememberWireOutputs(a, .unpack(id), save.chat, &shown);
+    }
+    for (save.agents) |entry| try rememberWireOutputs(a, .unpack(entry.id), entry.chat, &shown);
+    for (save.archived_agents) |entry| try rememberWireOutputs(a, .unpack(entry.id), entry.chat, &shown);
+}
+
+fn rememberWireOutputs(a: *app.App, agent_id: r.AgentId, chat: []const WireMessage, shown: *const std.StringHashMapUnmanaged(void)) !void {
+    if (agent_id.index >= r.agent_registry.max_agents) return;
+    for (chat) |message| for (message.parts) |part| switch (part) {
+        .tool_result => |result| if (shown.contains(result.call_id)) try a.setToolOutput(agent_id, result.call_id, result.content),
+        else => {},
+    };
 }
 
 fn rememberWireImages(a: *app.App, agent_id: r.AgentId, chat: []const WireMessage, alloc: std.mem.Allocator) !void {

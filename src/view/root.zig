@@ -10,6 +10,7 @@ pub const blocks = @import("blocks.zig");
 pub const chrome = @import("chrome.zig");
 pub const completion = @import("completion.zig");
 pub const composer = @import("composer.zig");
+pub const folds = @import("folds.zig");
 pub const layout = @import("layout.zig");
 pub const permission = @import("permission.zig");
 pub const scene = @import("scene.zig");
@@ -34,7 +35,6 @@ pub const FrameSnapshot = struct {
     resize_gen: ?*const u64 = null,
     resize_seen: u64 = 0,
     tools: std.ArrayList(FrameSnapshotTool) = .empty,
-    calls: std.ArrayList(tools.GroupCall) = .empty,
 };
 
 /// Render-only state owned by the view layer.
@@ -50,11 +50,8 @@ pub const State = struct {
     entry_layout: ?timeline.LayoutKey = null,
     entry_content: ?timeline.ContentKey = null,
     frame_snapshot: FrameSnapshot = .{},
-    /// Flipped folds: first call ids of expanded tool runs, and keys of edit
-    /// diffs toggled away from the `show_diffs` default; session allocated.
-    tool_runs_expanded: std.StringHashMapUnmanaged(void) = .empty,
-    /// Fold rows drawn last frame, hit-tested by mouse clicks.
-    tool_run_hits: std.ArrayList(tool_runs.ToolRunHit) = .empty,
+    folds: folds.Store = .{},
+    prompt_hits: r.ask_session.Hits = .{},
     composer_area: r.tui.Rect = .{},
     composer_progress_h: u16 = 0,
 
@@ -62,20 +59,17 @@ pub const State = struct {
         self.arena_timeline_render.deinit();
         self.entry_cache.deinit(gpa);
         self.frame_snapshot.tools.deinit(gpa);
-        self.frame_snapshot.calls.deinit(gpa);
-        self.clearRunHits(gpa);
-        self.tool_run_hits.deinit(gpa);
-    }
-
-    pub fn clearRunHits(self: *State, gpa: std.mem.Allocator) void {
-        for (self.tool_run_hits.items) |hit| gpa.free(hit.run.id);
-        self.tool_run_hits.clearRetainingCapacity();
+        self.folds.deinit(gpa);
     }
 
     /// Drop cached layouts from timeline entry `idx` on. Their blocks stay
     /// in the render arena until the next full invalidation.
     pub fn invalidateFrom(self: *State, idx: usize) void {
         if (self.entry_cache.items.len > idx) self.entry_cache.shrinkRetainingCapacity(idx);
+    }
+
+    pub fn invalidateEntry(self: *State, idx: usize) void {
+        if (idx < self.entry_cache.items.len) self.entry_cache.items[idx] = null;
     }
 
     pub fn followLatest(self: *State) void {
@@ -92,6 +86,7 @@ pub const State = struct {
 };
 
 pub fn render(app: *App, area: r.tui.Rect, buf: *r.tui.Buffer) void {
+    app.view.prompt_hits.clear();
     chrome.refreshLuaStatusBar(app);
     if (!renderFrameSnapshot(app, buf)) {
         renderCore(app, area, buf);
@@ -138,28 +133,21 @@ fn frameSnapshotUsable(app: *App, buf: *const r.tui.Buffer) bool {
 }
 
 fn repaintFrameSnapshotTools(app: *App, alloc: std.mem.Allocator, buf: *r.tui.Buffer) void {
-    const calls = app.view.frame_snapshot.calls.items;
     for (app.view.frame_snapshot.tools.items) |tool| {
-        const item = tools.buildToolGroupParagraph(app, alloc, calls[tool.calls_start..][0..tool.calls_len], tool.inner_w) catch {
+        const head = tools.buildCallHead(app, alloc, tool.call, tool.inner_w) catch {
             app.view.frame_snapshot.valid = false;
             continue;
         };
-        var p = item.p;
+        var p = head.item.p;
         p.padding = tool.padding;
         p.scroll_offset = tool.scroll_offset;
         p.render(alloc, tool.rect, tool.rect, buf);
     }
 }
 
-pub fn recordFrameSnapshotTool(app: *App, calls: []const tools.GroupCall, p: r.tui.Paragraph, rect: r.tui.Rect, inner_w: u16) void {
-    const start = app.view.frame_snapshot.calls.items.len;
-    app.view.frame_snapshot.calls.appendSlice(app.gpa, calls) catch {
-        app.view.frame_snapshot.valid = false;
-        return;
-    };
+pub fn recordFrameSnapshotTool(app: *App, call: tools.CallBlock, p: r.tui.Paragraph, rect: r.tui.Rect, inner_w: u16) void {
     app.view.frame_snapshot.tools.append(app.gpa, .{
-        .calls_start = start,
-        .calls_len = calls.len,
+        .call = call,
         .inner_w = inner_w,
         .padding = p.padding,
         .scroll_offset = p.scroll_offset,
@@ -265,9 +253,8 @@ fn renderCore(app: *App, area: r.tui.Rect, buf: *r.tui.Buffer) void {
     _ = app.arena_frame.reset(.free_all);
     const frame_alloc = app.arena_frame.allocator();
     app.view.frame_snapshot.tools.clearRetainingCapacity();
-    app.view.frame_snapshot.calls.clearRetainingCapacity();
     app.inline_placements.clearRetainingCapacity();
-    app.view.clearRunHits(app.gpa);
+    app.view.folds.clearHits(app.gpa);
     for (app.inline_images.entries.items) |entry| entry.frame_pinned = false;
     app.inline_images.prune(app.gpa);
     app.view.frame_snapshot.valid = true;
@@ -350,8 +337,7 @@ fn underlineImageTokens(buf: *r.tui.Buffer) void {
 }
 
 pub const FrameSnapshotTool = struct {
-    calls_start: usize,
-    calls_len: usize,
+    call: tools.CallBlock,
     inner_w: u16,
     padding: r.tui.Padding,
     scroll_offset: usize,

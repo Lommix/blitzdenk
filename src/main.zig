@@ -986,7 +986,8 @@ pub fn run(
                                     }
                                     if (app.closeCompletion()) continue;
                                     // esc cancels only an active ask, not the run.
-                                    if ((app.input_mode == .perm_select or app.input_mode == .perm_message) and app.askSession() != null) {
+                                    const prompting = app.input_mode == .perm_select or app.input_mode == .perm_message;
+                                    if (prompting and !app.promptIsApproval() and app.promptSession() != null) {
                                         app.cancelAsk();
                                         continue;
                                     }
@@ -1077,18 +1078,12 @@ pub fn run(
                                 }
                                 if (app.fieldOp(.insert, k.textSlice())) continue;
                                 switch (app.input_mode) {
-                                    .perm_select => |*ps| {
-                                        if (app.askSession()) |s| {
-                                            if (c == 'j') s.moveCursor(1);
-                                            if (c == 'k') s.moveCursor(-1);
-                                            if (c == 'h') s.prevTab();
-                                            if (c == 'l') s.nextTab();
-                                            if (c == ' ') s.toggle();
-                                        } else {
-                                            const max_sel = app.permSelectMaxIndex();
-                                            if (c == 'j' and ps.selected < max_sel) ps.selected += 1;
-                                            if (c == 'k' and ps.selected > 0) ps.selected -= 1;
-                                        }
+                                    .perm_select => if (app.promptSession()) |s| {
+                                        if (c == 'j') s.moveCursor(1);
+                                        if (c == 'k') s.moveCursor(-1);
+                                        if (c == 'h') s.prevTab();
+                                        if (c == 'l') s.nextTab();
+                                        if (c == ' ') s.toggle();
                                     },
                                     .wizard => |*w| {
                                         if (c == 'j') w.moveCursor(1);
@@ -1099,9 +1094,7 @@ pub fn run(
                             },
                             .arrow_up => switch (app.input_mode) {
                                 .perm_select => {
-                                    if (app.askSession()) |s| s.moveCursor(-1) else if (app.input_mode.perm_select.selected > 0) {
-                                        app.input_mode.perm_select.selected -= 1;
-                                    }
+                                    if (app.promptSession()) |s| s.moveCursor(-1);
                                 },
                                 .wizard => |*w| {
                                     w.moveCursor(-1);
@@ -1110,10 +1103,7 @@ pub fn run(
                             },
                             .arrow_down => switch (app.input_mode) {
                                 .perm_select => {
-                                    if (app.askSession()) |s| s.moveCursor(1) else {
-                                        const max_sel = app.permSelectMaxIndex();
-                                        if (app.input_mode.perm_select.selected < max_sel) app.input_mode.perm_select.selected += 1;
-                                    }
+                                    if (app.promptSession()) |s| s.moveCursor(1);
                                 },
                                 .wizard => |*w| {
                                     w.moveCursor(1);
@@ -1122,13 +1112,13 @@ pub fn run(
                             },
                             .arrow_left => switch (app.input_mode) {
                                 .perm_select => {
-                                    if (app.askSession()) |s| s.prevTab();
+                                    if (app.promptSession()) |s| s.prevTab();
                                 },
                                 else => {},
                             },
                             .arrow_right => switch (app.input_mode) {
                                 .perm_select => {
-                                    if (app.askSession()) |s| s.nextTab();
+                                    if (app.promptSession()) |s| s.nextTab();
                                 },
                                 else => {},
                             },
@@ -1158,52 +1148,14 @@ pub fn run(
                             },
                             .enter => switch (app.input_mode) {
                                 .perm_message => |*pm| {
-                                    if (pm.field.isEmpty()) {
-                                        app.enterPermSelect();
-                                        break;
-                                    }
-                                    if (app.askSession()) |s| {
-                                        switch (s.message(pm.field.slice())) {
-                                            .submitted => app.submitAsk(),
-                                            // Back to the picker: the message
-                                            // field must not leak its text into
-                                            // the next question.
-                                            else => app.enterPermSelect(),
-                                        }
-                                        app.dirty = true;
-                                        break;
-                                    }
-                                    // Page-allocated like hook deny reasons:
-                                    // the tool thread reads it after settle.
-                                    if (std.heap.page_allocator.dupe(u8, pm.field.slice())) |reason| {
-                                        app.resolveActivePermission(.{ .message = reason });
-                                    } else |_| app.resolveActivePermission(.denied);
-                                    app.view.followLatest();
+                                    const s = app.promptSession() orelse break;
+                                    app.applyPromptOutcome(s.message(pm.field.slice()));
+                                    break;
                                 },
-                                .perm_select => |*ps| {
-                                    if (app.askSession()) |s| {
-                                        switch (s.enter()) {
-                                            .open_message => app.enterPermMessage(),
-                                            .submitted => app.submitAsk(),
-                                            .none, .advance => {},
-                                        }
-                                        app.dirty = true;
-                                        break;
-                                    }
-
-                                    if (app.active_permission == null) break;
-
-                                    // Generic 3-option (yes / no / enter message)
-                                    switch (ps.selected) {
-                                        0 => app.resolveActivePermission(.approved),
-                                        1 => app.resolveActivePermission(.denied),
-                                        2 => {
-                                            app.enterPermMessage();
-                                            break;
-                                        },
-                                        else => {},
-                                    }
-                                    app.view.followLatest();
+                                .perm_select => {
+                                    const s = app.promptSession() orelse break;
+                                    app.applyPromptOutcome(s.enter());
+                                    break;
                                 },
                                 .text => {
                                     _ = app.closeCompletion();
@@ -1668,12 +1620,15 @@ fn handleMouse(
         }
     } else if (handleSceneMouse(app, m)) {
         mouse_press.* = null;
+    } else if (m.button == .left and m.action == .press and app.clickPromptAt(m.x, m.y)) {
+        mouse_press.* = null;
     } else {
         if (!r.view.timeline.handleScrollbarMouse(app, m)) {
             const res = term.handleMouse(m);
             if (res.copied) {
                 app.notifications.append(gpa, app.nowMillis(), "Copied to clipboard!", .{}) catch {};
             }
+            if (res.wheel != 0 and r.view.folds.scrollAt(app, m.x, m.y, res.wheel)) return;
             if (res.wheel < 0) {
                 try app.cmd_queue.append(io, .{ .scroll = .{ .up = @intCast(-res.wheel) } });
             } else if (res.wheel > 0) {
@@ -1685,7 +1640,7 @@ fn handleMouse(
         }
         if (m.button == .left and m.action == .release) {
             if (mouse_press.*) |press| {
-                if (press.x == m.x and press.y == m.y and !r.view.tool_runs.toggleToolRunAt(app, m.x, m.y)) {
+                if (press.x == m.x and press.y == m.y and !r.view.folds.toggleAt(app, m.x, m.y)) {
                     openImageAt(app, term, m.x, m.y);
                 }
             }

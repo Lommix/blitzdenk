@@ -142,6 +142,10 @@ local my_tool = blitz.register_tool({
 - Model numbers can arrive as strings (`{"id":"65537"}`). `tonumber()` them
   before any `blitz.agent.*` call; those reject strings with `not a number`.
 - `error("...")` fails the call; only the message reaches the chat.
+- The timeline shows the `set_status` text with the result folded below it, as
+  for built-in tools. The user clicks to open it; a body over 100 rows scrolls
+  on its own. Put the summary in the status, the detail in `msg`. Files changed
+  through `ctx:call` edits show as extra diff folds on the same row.
 - Results, errors, and `ctx:call`/`ctx:batch` output share the bash/read
   cap: tail kept, full text spilled to a file with a locator. A capped string
   is incomplete input for parsing or JSON decoding.

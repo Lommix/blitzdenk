@@ -1,69 +1,27 @@
 //! Tool run grouping: fold consecutive tool calls into collapsible runs, with
-//! fold summaries, click hit testing, and expanded-run cache invalidation.
+//! their fold summaries.
 const std = @import("std");
 const r = @import("../root.zig");
 const App = r.app.App;
 const blocks = @import("blocks.zig");
+const folds = @import("folds.zig");
 const timeline = @import("timeline.zig");
-
-/// Flip the tool run or edit diff whose fold row sits at (x, y).
-pub fn toggleToolRunAt(self: *App, x: u16, y: u16) bool {
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    for (self.view.tool_run_hits.items) |hit| {
-        if (!hit.rect.contains(x, y)) continue;
-        toggleRun(self, hit.run);
-        return true;
-    }
-    return false;
-}
-
-/// Flip the fold of `run` and drop cached layouts from its first entry on.
-/// Expanding leaves follow mode so the pinned scroll path keeps the fold row
-/// in place while the rows open below it; a collapse shrinks the offset back
-/// and resumes following once it reaches 0.
-pub fn toggleRun(app: *App, run: ToolRun) void {
-    const expanded = &app.view.tool_runs_expanded;
-    if (!expanded.remove(run.id)) {
-        // Run ids of the streaming entry live in the preview arena, which a
-        // flush resets; the key must outlive it.
-        const key = app.sessionAlloc().dupe(u8, run.id) catch return;
-        expanded.put(app.sessionAlloc(), key, {}) catch return;
-        if (app.view.auto_scroll) {
-            app.view.auto_scroll = false;
-            app.view.scroll_offset = 0;
-        }
-    }
-    app.view.invalidateFrom(run.entry);
-    app.dirty = true;
-}
-
-pub const ToolRunHit = struct {
-    rect: r.tui.Rect,
-    /// `run.id` is owned by `State.tool_run_hits`: a flush may free the source
-    /// between the frame that drew the row and the click.
-    run: ToolRun,
-};
 
 /// Calls a collapsed run keeps visible, newest last.
 const tool_run_visible = 3;
 
 /// Consecutive tool calls across timeline entries. Visible text, role
 /// headers, shown thinking or diffs and calls with sub-agents attached break
-/// a run. An edit fold reuses the type with `len` 0.
+/// a run.
 pub const ToolRun = struct {
-    /// Call id of the first call, or the key of an edit fold; keys
-    /// `tool_runs_expanded` and click hits.
-    id: []const u8,
-    /// Timeline index of the entry holding the first call.
-    entry: usize,
+    /// Keyed by the call id of the first call.
+    fold: folds.Fold,
     len: u32 = 0,
-    expanded: bool = false,
 
     /// Run position of the summary row; null when the run never collapses.
     pub fn anchor(self: ToolRun) ?u32 {
         if (self.len <= tool_run_visible) return null;
-        return if (self.expanded) 0 else self.len - tool_run_visible;
+        return if (self.fold.open) 0 else self.len - tool_run_visible;
     }
 };
 
@@ -96,20 +54,13 @@ pub const ToolRuns = struct {
             .entry = idx,
         };
     }
-
-    pub fn hasDiff(self: ToolRuns, call_id: []const u8) bool {
-        for (self.diffs) |diff| {
-            if (std.mem.eql(u8, diff.call_id, call_id)) return true;
-        }
-        return false;
-    }
 };
 
 pub fn computeToolRuns(
     alloc: std.mem.Allocator,
     entries: []const r.app.TimelineEntry,
     tail: ?r.app.TimelineEntry,
-    expanded: *const std.StringHashMapUnmanaged(void),
+    store: *const folds.Store,
     flags: r.app.AppFlags,
     statuses: *r.app.ToolStatusStore,
 ) !ToolRuns {
@@ -137,7 +88,7 @@ pub fn computeToolRuns(
                 if (open == null) {
                     open = @intCast(runs.items.len);
                     open_entry = idx;
-                    try runs.append(alloc, .{ .id = call.call_id, .entry = idx, .expanded = expanded.contains(call.call_id) });
+                    try runs.append(alloc, .{ .fold = store.resolve(.{ .kind = .run, .id = call.call_id }, idx, flags) });
                 }
                 const run = &runs.items[open.?];
                 try slots.append(alloc, .{ .run = open.?, .pos = run.len });
@@ -176,20 +127,17 @@ pub fn appendRunSummary(
     p.style.bg = app.theme.bg;
     var line = r.tui.Line{};
     const style: r.tui.Style = .{ .fg = app.theme.muted };
-    if (run.expanded) {
+    if (run.fold.open) {
         try line.pushSpanPrint(arena, "▾ {d} calls", .{run.len}, style);
     } else {
         try line.pushSpanPrint(arena, "▸ {d} earlier calls", .{run.len - tool_run_visible}, style);
     }
     try p.lines.append(arena, line);
-    const h = p.totalHeightLong(inner_w);
-    try out.append(arena, .{ .p = p, .h = h, .kind = .{ .tool_group = .{ .toggle = run } } });
-    total.* += h;
-    blocks.collapsePadding(out, total);
+    try blocks.push(arena, out, total, .{ .p = p, .kind = .tool, .fold = run.fold }, inner_w);
 }
 
 fn runTestStack(app: *App, alloc: std.mem.Allocator, entries: []const r.app.TimelineEntry) ![]const []const u8 {
-    const runs = try computeToolRuns(alloc, entries, null, &app.view.tool_runs_expanded, app.flags, &app.tool_status_entries.value);
+    const runs = try computeToolRuns(alloc, entries, null, &app.view.folds, app.flags, &app.tool_status_entries.value);
     var items: std.ArrayList(blocks.RenderParagraphItem) = .empty;
     var total: usize = 0;
     var i = entries.len;
@@ -202,7 +150,7 @@ fn runTestStack(app: *App, alloc: std.mem.Allocator, entries: []const r.app.Time
     }
     var buf = try r.tui.Buffer.init(std.testing.allocator, .{ .width = 40, .height = 30 });
     defer buf.deinit();
-    app.view.clearRunHits(app.gpa);
+    app.view.folds.clearHits(app.gpa);
     timeline.renderTimelineStack(app, .{ .items = items, .total = total }, .{ .width = 40, .height = 30 }, &buf);
 
     // Text of every line, top-down.
@@ -238,10 +186,8 @@ test "sequential bash and read calls collapse to the newest three and expand on 
     app.dirty = false;
     app.view.followLatest();
     app.tool_status_entries = .{};
-    app.view.tool_runs_expanded = .empty;
-    app.view.tool_run_hits = .empty;
-    defer app.view.tool_run_hits.deinit(gpa);
-    defer app.view.clearRunHits(gpa);
+    app.view.folds = .{};
+    defer app.view.folds.deinit(gpa);
     app.view.entry_cache = .empty;
     app.view.entry_layout = null;
     app.view.entry_content = null;
@@ -280,20 +226,21 @@ test "sequential bash and read calls collapse to the newest three and expand on 
         .{ .role = .agent, .parts = parts[6..7] },
     };
 
-    const runs = try computeToolRuns(alloc, &entries, null, &app.view.tool_runs_expanded, app.flags, &app.tool_status_entries.value);
+    const run_key = folds.Key{ .kind = .run, .id = "c1" };
+    const runs = try computeToolRuns(alloc, &entries, null, &app.view.folds, app.flags, &app.tool_status_entries.value);
     try std.testing.expectEqual(@as(usize, 1), runs.runs.len);
     try std.testing.expectEqual(@as(u32, 7), runs.runs[0].len);
     try std.testing.expectEqual(@as(usize, 1), runs.open_entry);
 
     app.flags.show_thinking = true;
-    const split = try computeToolRuns(alloc, &entries, null, &app.view.tool_runs_expanded, app.flags, &app.tool_status_entries.value);
+    const split = try computeToolRuns(alloc, &entries, null, &app.view.folds, app.flags, &app.tool_status_entries.value);
     try std.testing.expectEqual(@as(usize, 2), split.runs.len);
     try std.testing.expectEqual(@as(u32, 6), split.runs[1].len);
     app.flags.show_thinking = false;
 
     const launcher = statuses.entries.getPtr("c2").?;
     try launcher.child_ids.append(alloc, .{ .index = 1, .generation = 0 });
-    const apart = try computeToolRuns(alloc, &entries, null, &app.view.tool_runs_expanded, app.flags, &app.tool_status_entries.value);
+    const apart = try computeToolRuns(alloc, &entries, null, &app.view.folds, app.flags, &app.tool_status_entries.value);
     try std.testing.expectEqual(@as(usize, 2), apart.runs.len);
     try std.testing.expect(apart.forEntry(2).slots[0].agent);
     launcher.child_ids.clearRetainingCapacity();
@@ -305,21 +252,21 @@ test "sequential bash and read calls collapse to the newest three and expand on 
     const want_collapsed = [_][]const u8{ "❯ you:", "go", "▸ 4 earlier calls", mid ++ "c5", mid ++ "c6", last ++ "c7" };
     try std.testing.expectEqual(want_collapsed.len, collapsed.len);
     for (want_collapsed, collapsed) |want, got| try std.testing.expectEqualStrings(want, got);
-    try std.testing.expectEqual(@as(usize, 1), app.view.tool_run_hits.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.view.folds.hits.items.len);
 
-    const hit = app.view.tool_run_hits.items[0].rect;
-    try std.testing.expect(!toggleToolRunAt(&app, hit.x, hit.y +| hit.height));
-    try std.testing.expect(toggleToolRunAt(&app, hit.x, hit.y));
-    try std.testing.expect(app.view.tool_runs_expanded.contains("c1"));
+    const hit = app.view.folds.hits.items[0].rect;
+    try std.testing.expect(!folds.toggleAt(&app, hit.x, hit.y +| hit.height));
+    try std.testing.expect(folds.toggleAt(&app, hit.x, hit.y));
+    try std.testing.expect(app.view.folds.resolve(run_key, 0, app.flags).open);
     try std.testing.expect(!app.view.auto_scroll);
     const expanded = try runTestStack(&app, alloc, &entries);
     const want_expanded = [_][]const u8{ "❯ you:", "go", "▾ 7 calls", mid ++ "c1", mid ++ "c2", mid ++ "c3", " │   more", mid ++ "c4", mid ++ "c5", mid ++ "c6", last ++ "c7" };
     try std.testing.expectEqual(want_expanded.len, expanded.len);
     for (want_expanded, expanded) |want, got| try std.testing.expectEqualStrings(want, got);
 
-    const again = app.view.tool_run_hits.items[0].rect;
-    try std.testing.expect(toggleToolRunAt(&app, again.x, again.y));
-    try std.testing.expect(!app.view.tool_runs_expanded.contains("c1"));
+    const again = app.view.folds.hits.items[0].rect;
+    try std.testing.expect(folds.toggleAt(&app, again.x, again.y));
+    try std.testing.expect(!app.view.folds.resolve(run_key, 0, app.flags).open);
 
     // A run that starts in the streaming entry carries a preview-arena id; a
     // flush frees it between the frame that drew the row and the click.
@@ -329,10 +276,10 @@ test "sequential bash and read calls collapse to the newest three and expand on 
     parts[0].tool_call.call_id = streamed;
     _ = try runTestStack(&app, alloc, &entries);
     @memset(streamed, 'x');
-    const stale = app.view.tool_run_hits.items[0].rect;
-    try std.testing.expect(toggleToolRunAt(&app, stale.x, stale.y));
-    app.view.clearRunHits(gpa);
-    try std.testing.expect(app.view.tool_runs_expanded.contains("c1"));
+    const stale = app.view.folds.hits.items[0].rect;
+    try std.testing.expect(folds.toggleAt(&app, stale.x, stale.y));
+    app.view.folds.clearHits(gpa);
+    try std.testing.expect(app.view.folds.resolve(run_key, 0, app.flags).open);
 
     app.cwd = "/work";
     app.flags.show_diffs = false;
@@ -346,8 +293,8 @@ test "sequential bash and read calls collapse to the newest three and expand on 
     const want_folded = [_][]const u8{ mid ++ "edit ./a.zig", " │  └ ▸ +1 -1 lines", last ++ "c7" };
     for (want_folded, folded[folded.len - want_folded.len ..]) |want, got| try std.testing.expectEqualStrings(want, got);
 
-    const head = app.view.tool_run_hits.items[0].rect;
-    try std.testing.expect(toggleToolRunAt(&app, head.x, head.y));
+    const head = app.view.folds.hits.items[0].rect;
+    try std.testing.expect(folds.toggleAt(&app, head.x, head.y));
     const opened = try runTestStack(&app, alloc, &edited);
     const want_opened = [_][]const u8{ mid ++ "edit ./a.zig", " │  └ ▾ +1 -1 lines", "file: /work/a.zig", "   1 - old", "     + new", last ++ "c7" };
     for (want_opened, opened[opened.len - want_opened.len ..]) |want, got| try std.testing.expectEqualStrings(want, got);
@@ -358,8 +305,8 @@ test "sequential bash and read calls collapse to the newest three and expand on 
     const want_closed = [_][]const u8{ ok ++ "compact handoff", " └ ▸ 2 lines" };
     for (want_closed, closed[closed.len - want_closed.len ..]) |want, got| try std.testing.expectEqualStrings(want, got);
 
-    for (app.view.tool_run_hits.items) |fold| {
-        if (std.mem.startsWith(u8, fold.run.id, "handoff#")) break toggleRun(&app, fold.run);
+    for (app.view.folds.hits.items) |hit_row| {
+        if (hit_row.fold.key.kind == .handoff) break folds.toggle(&app, hit_row.fold);
     } else return error.TestExpectedEqual;
     const shown = try runTestStack(&app, alloc, &compacted);
     try std.testing.expect(shown.len > closed.len);

@@ -5,6 +5,8 @@ const std = @import("std");
 const r = @import("../root.zig");
 const App = r.app.App;
 const blocks = @import("blocks.zig");
+const folds = @import("folds.zig");
+const scrollbar = @import("scrollbar.zig");
 const tool_runs = @import("tool_runs.zig");
 const tools = @import("tools.zig");
 const view = @import("root.zig");
@@ -22,7 +24,7 @@ pub fn handleScrollbarMouse(self: *App, m: r.tui.Terminal.Mouse) bool {
         if (m.action != .press) return false;
         if (!self.view.scrollbar.track.contains(m.x, m.y)) return false;
         const offset: usize = if (self.view.auto_scroll) 0 else self.view.scroll_offset;
-        const met = scrollbarMetrics(self.view.scrollbar.max, self.view.scrollbar.track.height, offset);
+        const met = scrollbar.metrics(self.view.scrollbar.max, self.view.scrollbar.track.height, offset);
         const nob_top = self.view.scrollbar.track.y + met.nob_top;
         const on_nob = m.y >= nob_top and m.y < nob_top + met.nob_h;
         self.view.scrollbar.grab = if (on_nob) m.y - nob_top else met.nob_h / 2;
@@ -54,7 +56,7 @@ fn dragScrollbarTo(self: *App, pointer_y: u16) void {
     const max_offset = self.view.scrollbar.drag_max;
     if (max_offset == 0) return;
     const v: usize = self.view.scrollbar.track.height;
-    const nob_h: usize = scrollbarNobHeight(max_offset, self.view.scrollbar.track.height);
+    const nob_h: usize = scrollbar.nobHeight(max_offset, self.view.scrollbar.track.height);
     const span = @max(v -| nob_h, 1);
     const rel_raw: isize = @as(isize, pointer_y) - @as(isize, self.view.scrollbar.track.y) - @as(isize, self.view.scrollbar.grab);
     const rel: usize = @intCast(@min(@max(rel_raw, 0), @as(isize, @intCast(span))));
@@ -221,7 +223,7 @@ fn prewrapItems(arena: std.mem.Allocator, items: []blocks.RenderParagraphItem, i
     var total: usize = 0;
     for (items) |*item| {
         if (!item.p.prewrap(arena, inner_w)) return null;
-        item.h = item.p.totalHeightLong(inner_w);
+        item.h = item.measure(inner_w);
         total += item.h;
     }
     return total;
@@ -247,7 +249,7 @@ pub fn buildTimelineStack(app: *App, alloc: std.mem.Allocator, inner_w: u16, inn
         const statuses = app.tool_status_entries.lock(app.io);
         defer statuses.unlock();
         break :blk .{
-            try tool_runs.computeToolRuns(alloc, app.timeline.items, app.streaming_entry, &app.view.tool_runs_expanded, app.flags, statuses.ptr),
+            try tool_runs.computeToolRuns(alloc, app.timeline.items, app.streaming_entry, &app.view.folds, app.flags, statuses.ptr),
             statuses.ptr.children_gen,
         };
     };
@@ -380,15 +382,13 @@ pub fn renderTimelineStack(app: *App, s: TimelineStack, area: r.tui.Rect, buf: *
         if (visible_top >= visible_bottom) continue;
 
         var p = e.p;
-        if (p.reverse) {
-            p.scroll_offset = @intCast(item_bottom - visible_bottom);
-        } else {
-            const skip: usize = @intCast(visible_top - item_top);
-            p.scroll_offset +|= skip -| p.padding.top;
-            p.padding.top -|= @intCast(@min(skip, p.padding.top));
-            const cut_bottom: usize = @intCast(item_bottom - visible_bottom);
-            p.padding.bottom -|= @intCast(@min(cut_bottom, p.padding.bottom));
-        }
+        const viewport = folds.Viewport.of(&app.view.folds, e);
+        if (viewport) |value| p.scroll_offset = value.scroll;
+        const skip: usize = @intCast(visible_top - item_top);
+        p.scroll_offset +|= skip -| p.padding.top;
+        p.padding.top -|= @intCast(@min(skip, p.padding.top));
+        const cut_bottom: usize = @intCast(item_bottom - visible_bottom);
+        p.padding.bottom -|= @intCast(@min(cut_bottom, p.padding.bottom));
 
         const sub: r.tui.Rect = .{
             .x = area.x,
@@ -396,21 +396,13 @@ pub fn renderTimelineStack(app: *App, s: TimelineStack, area: r.tui.Rect, buf: *
             .width = inner_w,
             .height = @intCast(visible_bottom - visible_top),
         };
-        if (e.kind.toggle()) |run| {
-            if (app.gpa.dupe(u8, run.id)) |owned| {
-                var hit_run = run;
-                hit_run.id = owned;
-                app.view.tool_run_hits.append(app.gpa, .{ .rect = sub, .run = hit_run }) catch app.gpa.free(owned);
-            } else |_| {}
+        if (e.fold) |fold| {
+            app.view.folds.recordHit(app.gpa, sub, fold, if (viewport) |value| .{ .body = value.hidden } else .head);
         }
-        switch (e.kind) {
-            .tool_group, .agent_call => |group| {
-                if (group.live_calls) |calls| view.recordFrameSnapshotTool(app, calls, p, sub, inner_w);
-                recordToolInlinePlacements(app, group.inline_images, p, sub);
-            },
-            .user_message, .agent_message, .edit => {},
-        }
+        if (e.live_call) |call| view.recordFrameSnapshotTool(app, call, p, sub, inner_w);
+        recordToolInlinePlacements(app, e.inline_images, p, sub);
         p.render(alloc, sub, area, buf);
+        if (viewport) |value| value.drawScrollbar(app.theme, e.h, skip, sub, buf);
     }
 }
 
@@ -460,43 +452,14 @@ fn recordInlinePlacement(
 
 pub const scrollbar_strip_width: u16 = 3;
 
-const ScrollbarMetrics = struct { nob_top: u16, nob_h: u16 };
-
-fn scrollbarNobHeight(max_offset: usize, viewport: u16) u16 {
-    const v: usize = viewport;
-    if (v == 0) return 0;
-    const total = v +| max_offset;
-    return @intCast(@min(v, @max(@as(usize, 1), v * v / total)));
-}
-
-fn scrollbarMetrics(max_offset: usize, viewport: u16, offset: usize) ScrollbarMetrics {
-    const v: usize = viewport;
-    if (v == 0 or max_offset == 0) return .{ .nob_top = 0, .nob_h = 0 };
-    const nob_h: usize = scrollbarNobHeight(max_offset, viewport);
-    const span = v - nob_h;
-    const off = @min(offset, max_offset);
-    const nob_top = (max_offset - off) * span / max_offset;
-    return .{ .nob_top = @intCast(nob_top), .nob_h = @intCast(nob_h) };
-}
-
 pub fn renderTimelineScrollbar(app: *App, cs: TimelineStack, content_area: r.tui.Rect, buf: *r.tui.Buffer) void {
     const viewport: usize = content_area.height;
     if (content_area.width == 0 or viewport == 0 or !cs.overflow) return;
     const live_max = cs.full_total -| viewport;
     const max_offset: usize = if (app.view.scrollbar.dragging) app.view.scrollbar.drag_max else live_max;
-    const met = scrollbarMetrics(max_offset, content_area.height, cs.scroll_offset);
+    const met = scrollbar.metrics(max_offset, content_area.height, cs.scroll_offset);
 
-    const track_x = content_area.x + content_area.width + 1;
-    const track_style: r.tui.Style = .{ .fg = app.theme.muted, .modifier = .{ .dim = true } };
-    var row: u16 = 0;
-    while (row < content_area.height) : (row += 1) {
-        buf.set(track_x, content_area.y + row, .{ .char = '│', .style = track_style });
-    }
-    const nob_style: r.tui.Style = .{ .fg = app.theme.info, .modifier = .{ .bold = true } };
-    var nob_row: u16 = 0;
-    while (nob_row < met.nob_h) : (nob_row += 1) {
-        buf.set(track_x, content_area.y + met.nob_top + nob_row, .{ .char = '█', .style = nob_style });
-    }
+    scrollbar.draw(app.theme, met, 0, content_area.x + content_area.width + 1, content_area.y, content_area.height, buf);
 
     app.view.scrollbar.track = .{
         .x = content_area.x + content_area.width,
@@ -573,11 +536,11 @@ test "hidden rows match the fully walked stack across tool seams and collapsed r
     app.timeline = .empty;
     try app.timeline.appendSlice(alloc, &entries);
 
-    const run = (try tool_runs.computeToolRuns(alloc, app.timeline.items, null, &app.view.tool_runs_expanded, app.flags, &app.tool_status_entries.value)).runs[0];
-    try std.testing.expectEqualStrings("a1", run.id);
+    const run = (try tool_runs.computeToolRuns(alloc, app.timeline.items, null, &app.view.folds, app.flags, &app.tool_status_entries.value)).runs[0];
+    try std.testing.expectEqualStrings("a1", run.fold.key.id);
     var totals: [2]usize = undefined;
     for (0..2) |expanded| {
-        if (expanded == 1) tool_runs.toggleRun(&app, run);
+        if (expanded == 1) folds.toggle(&app, run.fold);
         for (0..2) |_| { // second pass reads the entry cache
             app.view.followLatest();
             const full = try buildTimelineStack(&app, alloc, 40, 1000);
@@ -594,15 +557,15 @@ test "hidden rows match the fully walked stack across tool seams and collapsed r
 
     // From follow mode, expanding pins the rows on screen; collapsing again
     // shrinks the offset back to 0 and resumes following.
-    tool_runs.toggleRun(&app, run);
+    folds.toggle(&app, app.view.folds.resolve(run.fold.key, run.fold.entry, app.flags));
     app.view.followLatest();
     _ = try buildTimelineStack(&app, alloc, 40, 3);
-    tool_runs.toggleRun(&app, run);
+    folds.toggle(&app, app.view.folds.resolve(run.fold.key, run.fold.entry, app.flags));
     try std.testing.expect(!app.view.auto_scroll);
     const opened = try buildTimelineStack(&app, alloc, 40, 3);
     try std.testing.expect(opened.pinned_shift);
     try std.testing.expectEqual(totals[1] - totals[0], app.view.scroll_offset);
-    tool_runs.toggleRun(&app, run);
+    folds.toggle(&app, app.view.folds.resolve(run.fold.key, run.fold.entry, app.flags));
     const closed = try buildTimelineStack(&app, alloc, 40, 3);
     try std.testing.expect(closed.pinned_shift);
     try std.testing.expectEqual(@as(usize, 0), app.view.scroll_offset);

@@ -74,7 +74,7 @@ pub const Theme = struct {
 
 pub const InputMode = union(enum) {
     text: Text,
-    perm_select: PermSelect,
+    perm_select,
     perm_message: PermMessage,
     wizard: Wizard,
     session_picker: r.session_picker.Picker,
@@ -84,7 +84,6 @@ pub const InputMode = union(enum) {
         completion_selected: usize = 0,
         completion_query_len: usize = 0,
     };
-    pub const PermSelect = struct { selected: u8 = 0 };
     pub const PermMessage = struct { field: r.tui.Field(8192) = .{} };
     pub const Wizard = r.wizard.Wizard;
 };
@@ -183,6 +182,7 @@ pub const ToolStatusEntry = struct {
     is_error: ?bool = null,
     has_image: bool = false,
     image_url: []const u8 = "",
+    output: []const u8 = "",
 };
 
 const ToolStatusAgent = struct {
@@ -236,17 +236,22 @@ pub const ToolStatusStore = struct {
         }
     }
 
-    fn setResult(self: *ToolStatusStore, alloc: std.mem.Allocator, agent_id: r.AgentId, call_id: []const u8, is_error: bool, image_url: []const u8) !void {
+    fn entryForWrite(self: *ToolStatusStore, alloc: std.mem.Allocator, agent_id: r.AgentId, call_id: []const u8) !*ToolStatusEntry {
         const agent = try self.forWrite(alloc, agent_id);
-
         const entry = try agent.entries.getOrPut(alloc, call_id);
         if (!entry.found_existing) {
             entry.key_ptr.* = try alloc.dupe(u8, call_id);
             entry.value_ptr.* = .{};
         }
-        entry.value_ptr.is_error = is_error;
-        entry.value_ptr.has_image = entry.value_ptr.has_image or image_url.len > 0 or agent.image_calls.contains(call_id);
-        if (agent.image_urls.get(call_id)) |url| entry.value_ptr.image_url = url;
+        return entry.value_ptr;
+    }
+
+    fn setResult(self: *ToolStatusStore, alloc: std.mem.Allocator, agent_id: r.AgentId, call_id: []const u8, is_error: bool, image_url: []const u8) !void {
+        const agent = try self.forWrite(alloc, agent_id);
+        const entry = try self.entryForWrite(alloc, agent_id, call_id);
+        entry.is_error = is_error;
+        entry.has_image = entry.has_image or image_url.len > 0 or agent.image_calls.contains(call_id);
+        if (agent.image_urls.get(call_id)) |url| entry.image_url = url;
         if (image_url.len > 0) try self.markImage(alloc, agent_id, call_id, image_url);
     }
 };
@@ -306,7 +311,8 @@ pub const App = struct {
     //-----------------
     active_permission: ?*r.permissions.Request = null,
     active_selection: ?*r.selection.Selection = null,
-    /// Widget state of the active ask permission, bound to its ticket.
+    approval_question: r.permissions.Question = .{},
+    /// Widget state of the active permission, bound to its ticket.
     /// Selections carry their own session.
     ask_session: ?r.ask_session.Session = null,
     ask_session_ticket: u64 = 0,
@@ -604,15 +610,14 @@ pub const App = struct {
         }
     }
 
-    /// Widget session of the ask on screen: the active ask permission, else
+    /// Widget session of the prompt on screen: the active permission, else
     /// the active selection. The permission session is rebuilt per ticket, so
     /// a new request never inherits stale progress.
-    pub fn askSession(self: *App) ?*r.ask_session.Session {
+    pub fn promptSession(self: *App) ?*r.ask_session.Session {
         if (self.active_permission) |perm| {
-            if (perm.payload != .ask) return null;
             if (self.ask_session == null or self.ask_session_ticket != perm.ticket) {
                 if (self.ask_session) |*s| s.deinit();
-                self.ask_session = .init(perm.payload.ask.questions);
+                self.ask_session = .init(self.promptQuestions(perm));
                 self.ask_session_ticket = perm.ticket;
             }
             return &self.ask_session.?;
@@ -621,16 +626,45 @@ pub const App = struct {
         return null;
     }
 
-    /// Settle the ask on screen with its answers. No-op while a question is
+    fn promptQuestions(self: *App, perm: *const r.permissions.Request) []const r.permissions.Question {
+        self.approval_question = switch (perm.payload) {
+            .ask => |ask| return ask.questions,
+            .call => |call| r.permissions.approvalQuestion("", call.description),
+            .diff => |diff| r.permissions.approvalQuestion(if (perm.tool_name.len > 0) perm.tool_name else "edit", diff.path),
+        };
+        return (&self.approval_question)[0..1];
+    }
+
+    pub fn promptIsApproval(self: *const App) bool {
+        const perm = self.active_permission orelse return false;
+        return perm.payload != .ask;
+    }
+
+    /// Settle the prompt on screen with its answers. No-op while a question is
     /// still open.
-    pub fn submitAsk(self: *App) void {
-        const s = self.askSession() orelse return;
+    pub fn submitPrompt(self: *App) void {
+        const s = self.promptSession() orelse return;
         const answers = s.takeAnswers() orelse return;
-        if (self.active_permission != null) {
-            self.resolveActivePermission(.{ .answers = answers });
-        } else {
-            self.resolveActiveSelection(answers);
+        if (self.active_permission == null) return self.resolveActiveSelection(answers);
+        self.resolveActivePermission(if (self.promptIsApproval()) r.permissions.approvalState(answers.items[0]) else .{ .answers = answers });
+        self.view.followLatest();
+    }
+
+    pub fn applyPromptOutcome(self: *App, outcome: r.ask_session.Outcome) void {
+        switch (outcome) {
+            .open_message => self.enterPermMessage(),
+            .submitted => self.submitPrompt(),
+            .none, .advance => self.enterPermSelect(),
         }
+        self.dirty = true;
+    }
+
+    pub fn clickPromptAt(self: *App, x: u16, y: u16) bool {
+        const target = self.view.prompt_hits.at(x, y) orelse return false;
+        self.view.prompt_hits.clear();
+        const s = self.promptSession() orelse return false;
+        self.applyPromptOutcome(s.activate(target));
+        return true;
     }
 
     /// Cancel only the ask on screen, never the agent run.
@@ -641,16 +675,6 @@ pub const App = struct {
             self.resolveActiveSelection(null);
         }
         self.view.followLatest();
-    }
-
-    /// Highest reachable perm_select row for a non-ask permission. Asks
-    /// navigate through their session.
-    pub fn permSelectMaxIndex(self: *App) u8 {
-        const entry = self.active_permission orelse return 0;
-        return switch (entry.payload) {
-            .ask => 0,
-            .call, .diff => 2,
-        };
     }
 
     /// Session-scoped allocator. Wiped on reset.
@@ -724,6 +748,14 @@ pub const App = struct {
         defer g.unlock();
         defer self.publishToolStatus(agent_id, call_id, g.ptr);
         try g.ptr.setResult(self.sessionAlloc(), agent_id, call_id, is_error, "");
+    }
+
+    pub fn setToolOutput(self: *App, agent_id: r.AgentId, call_id: []const u8, output: []const u8) !void {
+        if (agent_id.index >= r.agent_registry.max_agents) return error.InvalidAgent;
+        const g = self.tool_status_entries.lock(self.io);
+        defer g.unlock();
+        const entry = try g.ptr.entryForWrite(self.sessionAlloc(), agent_id, call_id);
+        entry.output = try self.sessionAlloc().dupe(u8, output);
     }
 
     pub fn markToolImageUrl(self: *App, agent_id: r.AgentId, call_id: []const u8, image_url: []const u8) !void {
@@ -872,8 +904,7 @@ pub const App = struct {
         self.dirty = true;
         _ = self.arena_session.reset(.free_all);
         self.timeline = .empty;
-        self.view.tool_runs_expanded = .empty;
-        self.view.clearRunHits(self.gpa);
+        self.view.folds.reset(self.gpa);
         self.view.invalidateRenderCache();
         self.context_factory.resetLoadedTools() catch {};
         self.lua_state.reset(self.io, self.gpa);
@@ -1135,7 +1166,7 @@ pub const App = struct {
     }
 
     pub fn enterPermSelect(self: *App) void {
-        self.input_mode = .{ .perm_select = .{} };
+        self.input_mode = .perm_select;
     }
 
     pub fn enterPermMessage(self: *App) void {
@@ -1756,7 +1787,7 @@ pub const App = struct {
     pub fn moveCursorVertical(self: *App, delta: i32) bool {
         const content_width = r.view.composer.inputContentWidth(self.view.composer_area.width);
         const width: usize = switch (self.input_mode) {
-            .perm_message => r.view.permission.permFieldTextWidth(self, content_width -| 2),
+            .perm_message => r.view.permission.permFieldTextWidth(content_width -| 2),
             else => r.view.composer.inputTextWidth(content_width, r.view.composer.modePromptCols(&self.input_mode)),
         };
         if (width == 0) return false;
@@ -2141,6 +2172,7 @@ pub const App = struct {
             },
             .tool_done => |info| {
                 try self.setToolResult(agent_id, info.tool_call_id, info.is_error);
+                if (is_main) try self.setToolOutput(agent_id, info.tool_call_id, info.output);
             },
             .step => |step| {
                 if (is_main) {
@@ -2335,7 +2367,7 @@ pub const App = struct {
         while (i > 0) {
             i -= 1;
             for (self.timeline.items[i].parts) |part| {
-                if (part != .tool_call or !std.mem.eql(u8, part.tool_call.call_id, diff.call_id)) continue;
+                if (part != .tool_call or parts[0].diff.sourceOf(part.tool_call.call_id) == .unrelated) continue;
                 self.view.invalidateFrom(i);
                 return;
             }
@@ -2443,6 +2475,14 @@ pub const TimelinePart = union(enum) {
         path: []const u8,
         diff_lines: []const r.tui.DiffLine,
         call_id: []const u8 = "",
+
+        pub const Source = enum { direct, nested, unrelated };
+
+        pub fn sourceOf(self: DiffEntry, call_id: []const u8) Source {
+            if (call_id.len == 0 or !std.mem.startsWith(u8, self.call_id, call_id)) return .unrelated;
+            if (self.call_id.len == call_id.len) return .direct;
+            return if (self.call_id[call_id.len] == '/') .nested else .unrelated;
+        }
     };
 };
 
@@ -2905,7 +2945,7 @@ fn askTestApp(app: *App, registry: *r.agent_registry.Registry) void {
     app.selection_queue = .{ .value = .empty };
     app.permission_queue = .{ .value = .empty };
     app.pending_permissions = .empty;
-    app.input_mode = .{ .perm_select = .{} };
+    app.input_mode = .perm_select;
     app.ask_session = null;
     app.ask_session_ticket = 0;
     app.theme = .default;
@@ -2936,7 +2976,7 @@ test "ask permission widget resolves the batch through its session" {
     defer app.pending_permissions.deinit(std.testing.allocator);
     app.active_permission = &req;
 
-    const session = app.askSession().?;
+    const session = app.promptSession().?;
     try std.testing.expectEqual(r.ask_session.Outcome.advance, session.enter());
     session.toggle();
     session.moveCursor(1);
@@ -2944,9 +2984,9 @@ test "ask permission widget resolves the batch through its session" {
     session.moveCursor(1);
     try std.testing.expectEqual(r.ask_session.Outcome.submitted, session.enter());
 
-    app.submitAsk();
+    app.submitPrompt();
     try std.testing.expect(app.active_permission == null);
-    try std.testing.expect(app.askSession() == null);
+    try std.testing.expect(app.promptSession() == null);
     try std.testing.expect(req.event.isSet());
     try std.testing.expectEqual(@as(usize, 0), app.pending_permissions.items.len);
     const answers = req.state.answers;
@@ -2971,13 +3011,13 @@ test "a new ask request at a reused address starts a fresh session" {
     var req = r.permissions.Request{ .agent_id = agent_id, .ticket = 1, .payload = .{ .ask = .{ .questions = &questions } } };
     try app.pending_permissions.append(std.testing.allocator, &req);
     app.active_permission = &req;
-    try std.testing.expectEqual(r.ask_session.Outcome.submitted, app.askSession().?.enter());
-    app.submitAsk();
+    try std.testing.expectEqual(r.ask_session.Outcome.submitted, app.promptSession().?.enter());
+    app.submitPrompt();
 
     req = .{ .agent_id = agent_id, .ticket = 2, .payload = .{ .ask = .{ .questions = &questions } } };
     try app.pending_permissions.append(std.testing.allocator, &req);
     app.active_permission = &req;
-    const fresh = app.askSession().?;
+    const fresh = app.promptSession().?;
     try std.testing.expect(!fresh.isResolved(0));
     try std.testing.expect(fresh.takeAnswers() == null);
 }

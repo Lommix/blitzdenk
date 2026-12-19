@@ -73,6 +73,32 @@ pub fn formatResult(alloc: std.mem.Allocator, questions: []const Question, answe
 
 pub const Outcome = enum { none, open_message, advance, submitted };
 
+pub const Target = union(enum) { tab: u8, row: u8 };
+
+pub const Hits = struct {
+    items: [MAX_QUESTIONS + MAX_OPTIONS + 1]Hit = undefined,
+    len: usize = 0,
+
+    const Hit = struct { rect: tui.Rect, target: Target };
+
+    pub fn clear(self: *Hits) void {
+        self.len = 0;
+    }
+
+    fn add(self: *Hits, rect: tui.Rect, target: Target) void {
+        if (self.len == self.items.len) return;
+        self.items[self.len] = .{ .rect = rect, .target = target };
+        self.len += 1;
+    }
+
+    pub fn at(self: *const Hits, x: u16, y: u16) ?Target {
+        for (self.items[0..self.len]) |hit| {
+            if (hit.rect.contains(x, y)) return hit.target;
+        }
+        return null;
+    }
+};
+
 /// Interactive edit state for one ask request: active tab, per-question
 /// cursors and toggles, and resolved answers. Borrows `questions`.
 pub const Session = struct {
@@ -125,6 +151,28 @@ pub const Session = struct {
     pub fn nextTab(self: *Session) void {
         if (!self.isResolved(self.active)) return;
         if (self.active + 1 < self.questions.len) self.active += 1;
+    }
+
+    fn openTab(self: *Session, tab: u8) void {
+        while (self.active > tab) self.prevTab();
+        while (self.active < tab) {
+            const before = self.active;
+            self.nextTab();
+            if (self.active == before) return;
+        }
+    }
+
+    pub fn activate(self: *Session, target: Target) Outcome {
+        switch (target) {
+            .tab => |tab| {
+                self.openTab(tab);
+                return .none;
+            },
+            .row => |row| {
+                self.cursors[self.active] = row;
+                return self.enter();
+            },
+        }
     }
 
     /// Enter on the active question. Single-select resolves the highlighted
@@ -197,6 +245,7 @@ fn lineText(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
 }
 
 fn headerLine(buf: []u8, q: Question) []const u8 {
+    if (q.header.len == 0) return q.question;
     return lineText(buf, "[{s}] {s}", .{ q.header, q.question });
 }
 
@@ -245,7 +294,7 @@ pub const Colors = struct {
 
 /// Draw the active question. With `field_rows` set, the message row is left
 /// blank for the caller's message field and its area is returned.
-pub fn render(session: *const Session, colors: Colors, inner: tui.Rect, field_rows: ?u16, buf: *tui.Buffer) ?tui.Rect {
+pub fn render(session: *const Session, colors: Colors, inner: tui.Rect, field_rows: ?u16, buf: *tui.Buffer, hits: *Hits) ?tui.Rect {
     const x = inner.x + 1;
     const width = inner.width -| 1;
     if (width == 0 or inner.height == 0) return null;
@@ -253,7 +302,7 @@ pub fn render(session: *const Session, colors: Colors, inner: tui.Rect, field_ro
 
     var y = inner.y;
     if (session.questions.len > 1) {
-        renderTabs(session, colors, x, y, width, buf);
+        renderTabs(session, colors, x, y, width, buf, hits);
         y +|= 1;
     }
 
@@ -273,12 +322,13 @@ pub fn render(session: *const Session, colors: Colors, inner: tui.Rect, field_ro
         const line = rowLine(&line_buf, q, row, selected, session.isChecked(session.active, row));
         const used = text_utils.renderWrappedText(buf, line, x, y, width, bottom -| y, 2, style);
         if (used == 0) break;
+        hits.add(.{ .x = x, .y = y, .width = width, .height = used }, .{ .row = @intCast(row) });
         y +|= used;
     }
     return null;
 }
 
-fn renderTabs(session: *const Session, colors: Colors, x: u16, y: u16, width: u16, buf: *tui.Buffer) void {
+fn renderTabs(session: *const Session, colors: Colors, x: u16, y: u16, width: u16, buf: *tui.Buffer, hits: *Hits) void {
     var cx = x;
     for (session.questions, 0..) |_, i| {
         const resolved = session.isResolved(i);
@@ -291,7 +341,9 @@ fn renderTabs(session: *const Session, colors: Colors, x: u16, y: u16, width: u1
         else
             .{ .fg = colors.muted };
         buf.setStringMax(cx, y, text, style, width -| (cx -| x));
-        cx +|= @as(u16, if (resolved) 3 else 2);
+        const cols: u16 = if (resolved) 3 else 2;
+        hits.add(.{ .x = cx, .y = y, .width = cols, .height = 1 }, .{ .tab = @intCast(i) });
+        cx +|= cols;
     }
 }
 
@@ -469,10 +521,11 @@ test "render draws tab headline, checkboxes, and the active row" {
 
     var buf = try tui.Buffer.init(std.testing.allocator, .{ .width = 60, .height = 24 });
     defer buf.deinit();
+    var hits = Hits{};
     const inner = tui.Rect{ .x = 0, .y = 0, .width = 58, .height = 22 };
     const colors = Colors{ .accent = .{ .rgb = .{ .r = 122, .g = 162, .b = 247 } }, .muted = .{ .rgb = .{ .r = 128, .g = 128, .b = 128 } }, .text = .{ .rgb = .{ .r = 192, .g = 202, .b = 245 } } };
 
-    _ = render(&session, colors, inner, null, &buf);
+    _ = render(&session, colors, inner, null, &buf, &hits);
 
     // Tab headline: three numbers, tab 1 active (inverted).
     try std.testing.expectEqual(@as(u21, '1'), buf.get(1, 0).char);
@@ -497,7 +550,7 @@ test "render draws tab headline, checkboxes, and the active row" {
     session.toggle();
 
     buf.clear();
-    _ = render(&session, colors, inner, null, &buf);
+    _ = render(&session, colors, inner, null, &buf, &hits);
 
     try std.testing.expectEqual(@as(u21, '✓'), buf.get(1, 0).char);
     try std.testing.expectEqual(@as(u21, '1'), buf.get(2, 0).char);
@@ -518,10 +571,11 @@ test "render reserves the message row for an open field" {
 
     var buf = try tui.Buffer.init(std.testing.allocator, .{ .width = 60, .height = 24 });
     defer buf.deinit();
+    var hits = Hits{};
     const colors = Colors{ .accent = .{ .rgb = .{ .r = 1, .g = 2, .b = 3 } }, .muted = .{ .rgb = .{ .r = 4, .g = 5, .b = 6 } }, .text = .{ .rgb = .{ .r = 7, .g = 8, .b = 9 } } };
     const inner = tui.Rect{ .x = 0, .y = 0, .width = 58, .height = 22 };
 
-    const field = render(&session, colors, inner, 3, &buf).?;
+    const field = render(&session, colors, inner, 3, &buf, &hits).?;
     try std.testing.expectEqual(tui.Rect{ .x = 1, .y = 4, .width = 57, .height = 3 }, field);
     try std.testing.expect(rowContains(&buf, 2, "OAuth"));
     try std.testing.expect(!rowContains(&buf, 4, "enter message"));
@@ -529,7 +583,7 @@ test "render reserves the message row for an open field" {
     // Multi-select questions have no message row to reserve.
     var multi = Session.init(test_questions[2..3]);
     defer multi.deinit();
-    try std.testing.expect(render(&multi, colors, inner, 3, &buf) == null);
+    try std.testing.expect(render(&multi, colors, inner, 3, &buf, &hits) == null);
 }
 
 test "widgetHeight grows with the open field" {
@@ -573,7 +627,8 @@ test "one-question request renders without a tab headline" {
 
     var buf = try tui.Buffer.init(std.testing.allocator, .{ .width = 60, .height = 24 });
     defer buf.deinit();
-    _ = render(&session, .{ .accent = .{ .rgb = .{ .r = 1, .g = 2, .b = 3 } }, .muted = .{ .rgb = .{ .r = 4, .g = 5, .b = 6 } }, .text = .{ .rgb = .{ .r = 7, .g = 8, .b = 9 } } }, .{ .x = 0, .y = 0, .width = 58, .height = 22 }, null, &buf);
+    var hits = Hits{};
+    _ = render(&session, .{ .accent = .{ .rgb = .{ .r = 1, .g = 2, .b = 3 } }, .muted = .{ .rgb = .{ .r = 4, .g = 5, .b = 6 } }, .text = .{ .rgb = .{ .r = 7, .g = 8, .b = 9 } } }, .{ .x = 0, .y = 0, .width = 58, .height = 22 }, null, &buf, &hits);
     try std.testing.expectEqual(@as(u21, '['), buf.get(1, 0).char);
     try std.testing.expect(rowContains(&buf, 0, "Which method?"));
 }
