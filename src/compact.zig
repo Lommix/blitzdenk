@@ -56,6 +56,15 @@ pub const SUMMARIZATION_PROMPT =
     \\
 ;
 
+const SPLIT_TURN_PROMPT =
+    \\
+    \\The conversation is cut in the middle of a turn: the messages after the cut are kept verbatim, but the user request that started the turn is not. Add this section after "## Goal":
+    \\
+    \\## Current Request
+    \\[The latest user request above, quoted verbatim when short, with the progress made on it and the findings needed to understand the later work. Do not infer the later messages.]
+    \\
+;
+
 pub const SUMMARY_PREFIX =
     \\This message is an automatically generated checkpoint condensing an earlier span of this conversation. The messages after it are the most recent part, kept verbatim.
     \\You also have access to the state of the tools that were used before the checkpoint.
@@ -156,6 +165,7 @@ pub const Task = struct {
     messages: []const sdk.Message,
     force: bool,
     cache_key: ?[]const u8 = null,
+    max_output_tokens: u32 = 0,
     cancellation: sdk.CancellationToken = .{},
     finished: std.atomic.Value(bool) = .init(false),
     future: ?std.Io.Future(void) = null,
@@ -205,7 +215,7 @@ pub const Task = struct {
         defer self.finished.store(true, .release);
         self.result = switch (self.model.*) {
             .response => |*model| compactResponses(self.alloc, self.io, model, self.tools, self.messages, &self.cancellation, self.cache_key),
-            inline else => |*model| compactOrdinary(self.alloc, self.io, model.languageModel(), self.messages, &self.cancellation, self.force, self.cache_key),
+            inline else => |*model| compactOrdinary(self.alloc, self.io, model.languageModel(), self.messages, &self.cancellation, self.force, self.cache_key, self.max_output_tokens),
         } catch |err| {
             if (!@import("builtin").is_test) std.log.scoped(.compact).warn("compaction failed for {s}: {s}", .{ self.model.languageModel().modelId(), @errorName(err) });
             self.failure = err;
@@ -267,6 +277,7 @@ pub fn buildCompactPrompt(alloc: std.mem.Allocator, io: std.Io, messages: []cons
     }
     try transcript.writer.writeAll("</conversation>\n\n");
     try transcript.writer.writeAll(SUMMARIZATION_PROMPT);
+    if (splitsTurn(messages, cut_index)) try transcript.writer.writeAll(SPLIT_TURN_PROMPT);
     const text = try transcript.toOwnedSlice();
     const prompt = try alloc.alloc(sdk.Message, 2);
     prompt[0] = sdk.SystemMessage(SUMMARY_SYSTEM_PROMPT);
@@ -442,6 +453,7 @@ pub fn compactOrdinary(
     cancellation: ?*sdk.CancellationToken,
     force: bool,
     cache_key: ?[]const u8,
+    max_output_tokens: u32,
 ) !Outcome {
     const cut_index = if (force) computeForcedCutIndex(messages) else computeCutIndex(messages);
     if (cut_index == 0) return error.NothingToCompact;
@@ -452,14 +464,16 @@ pub fn compactOrdinary(
         .system = SUMMARY_SYSTEM_PROMPT,
         .messages = prompt[1..],
         .max_steps = 1,
+        .max_output_tokens = max_output_tokens,
         .hooks = .{ .on_provider_error = logProviderError },
         .timeout_ms = TIMEOUT_MS,
         .cancellation = cancellation,
         .cache_key = cache_key,
     });
-    const summary = if (result.text.len > 0) result.text else summaryFromMessages(result.messages);
+    if (result.finish_reason == .length) return error.SummaryTruncated;
+    if (std.mem.trim(u8, result.text, " \t\r\n").len == 0) return error.SummaryEmpty;
     return .{
-        .messages = try installSummaryAt(alloc, messages, if (summary.len > 0) summary else "(no summary available)", cut_index),
+        .messages = try installSummaryAt(alloc, messages, result.text, cut_index),
         .usage = result.total_usage,
     };
 }
@@ -565,17 +579,12 @@ fn findSystemMessage(messages: []const sdk.Message) ?sdk.Message {
     return null;
 }
 
-fn summaryFromMessages(messages: []const sdk.Message) []const u8 {
-    var i = messages.len;
-    while (i > 0) {
-        i -= 1;
-        if (messages[i].role != .assistant) continue;
-        for (messages[i].parts()) |part| switch (part) {
-            .text => |text| if (text.len > 0) return text,
-            else => {},
-        };
+fn splitsTurn(messages: []const sdk.Message, cut_index: usize) bool {
+    for (messages[cut_index..]) |message| {
+        if (message.role == .user and std.mem.startsWith(u8, message.text(), "<system-reminder>")) continue;
+        return message.role != .user;
     }
-    return "";
+    return false;
 }
 
 fn writeMessageForSummary(writer: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, message: sdk.Message) !void {
@@ -803,13 +812,13 @@ test "ordinary SDK compaction generates and installs a summary" {
     const messages = [_]sdk.Message{ sdk.SystemMessage("system"), sdk.UserMessage(&big), sdk.UserMessage("recent") };
     var fixture: u8 = 0;
     const vtable = sdk.model.ModelVTable{ .model_id = Fixture.modelId, .generate = Fixture.generate, .stream = Fixture.stream };
-    var outcome = try compactOrdinary(std.testing.allocator, std.testing.io, .{ .ctx = &fixture, .vtable = &vtable }, &messages, null, false, "compaction-session");
+    var outcome = try compactOrdinary(std.testing.allocator, std.testing.io, .{ .ctx = &fixture, .vtable = &vtable }, &messages, null, false, "compaction-session", 0);
     defer outcome.deinit();
     try std.testing.expectEqual(@as(u64, 12), outcome.usage.total_tokens);
     try std.testing.expect(std.mem.endsWith(u8, outcome.messages.messages[1].text(), "generated summary"));
 
     const small = [_]sdk.Message{ sdk.SystemMessage("system"), sdk.UserMessage("small conversation") };
-    var forced = try compactOrdinary(std.testing.allocator, std.testing.io, .{ .ctx = &fixture, .vtable = &vtable }, &small, null, true, "compaction-session");
+    var forced = try compactOrdinary(std.testing.allocator, std.testing.io, .{ .ctx = &fixture, .vtable = &vtable }, &small, null, true, "compaction-session", 0);
     defer forced.deinit();
     try std.testing.expectEqual(@as(usize, 2), forced.messages.messages.len);
     try std.testing.expect(std.mem.endsWith(u8, forced.messages.messages[1].text(), "generated summary"));

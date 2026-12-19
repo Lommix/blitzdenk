@@ -322,7 +322,7 @@ const ModelDef = LuaType{ .table_def = .{ .name = "BlitzModelDef", .fields = &.{
     .{ .name = "provider", .ty = LuaType.integer, .desc = "provider handle from add_provider" },
     .{ .name = "vision", .ty = LuaType.boolean, .optional = true, .desc = "model supports images" },
     .{ .name = "replay_reasoning", .ty = LuaType.boolean, .optional = true, .desc = "replay reasoning text as reasoning_content (deepseek/glm style); defaults true, set false to opt out" },
-    .{ .name = "reasoning", .ty = LuaType.boolean, .optional = true, .desc = "model accepts the agent reasoning effort; defaults true, set false to opt out" },
+    .{ .name = "reasoning", .ty = LuaType.boolean, .optional = true, .desc = "model accepts the agent reasoning effort; defaults true, set false to opt out (required for Claude models without effort support, such as Haiku 4.5 and Sonnet 4.5)" },
     .{ .name = "temperature", .ty = LuaType.number, .optional = true },
     .{ .name = "max_tokens", .ty = LuaType.integer, .optional = true },
     .{ .name = "max_completion_tokens", .ty = LuaType.integer, .optional = true },

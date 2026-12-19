@@ -66,6 +66,7 @@ pub const Catalog = enum { skill, capability, mcp, agent };
 
 pub const Flags = struct {
     cwd_seen: bool = false,
+    time_seen: bool = false,
     agents_context_files_seen: bool = false,
     cancel: bool = false,
     turn_canceled: bool = false,
@@ -290,6 +291,12 @@ pub const Agent = struct {
         try self.queued_messages.appendSlice(alloc, cloned);
     }
 
+    pub fn hasQueuedMessages(self: *Agent) bool {
+        self.injection_mutex.lockUncancelable(self.io);
+        defer self.injection_mutex.unlock(self.io);
+        return self.queued_messages.items.len > 0;
+    }
+
     pub fn start(self: *Agent, options: sdk.GenerateOptions) !void {
         if (self.resume_options) |*previous| previous.deinit();
         self.resume_options = try agent_run.OwnedOptions.clone(self.alloc, options);
@@ -325,6 +332,7 @@ pub const Agent = struct {
         self.compaction.estimated_input_tokens = plan.estimate;
         self.compact_task = compact.Task.init(self.alloc, self.io, &self.model, self.tools, self.history(), plan.force);
         self.compact_task.?.cache_key = self.cache_key;
+        self.compact_task.?.max_output_tokens = models.requiredOutputLimit(self.params);
         _ = self.last_active_ns.swap(@intCast(self.nowNs()), .monotonic);
         self.status = .compacting;
         self.compact_task.?.start();
@@ -741,7 +749,7 @@ pub const Agent = struct {
         const cache_key = self.cache_key;
         var outcome = switch (self.model) {
             .response => |*model| compact.compactResponses(scratch.allocator(), self.io, model, self.tools, messages, cancellation, cache_key),
-            inline else => |*model| compact.compactOrdinary(scratch.allocator(), self.io, self.run_model orelse model.languageModel(), messages, cancellation, force, cache_key),
+            inline else => |*model| compact.compactOrdinary(scratch.allocator(), self.io, self.run_model orelse model.languageModel(), messages, cancellation, force, cache_key, models.requiredOutputLimit(self.params)),
         } catch |err| {
             std.log.scoped(.agent).warn("in-step compaction failed ({s}); backing off before retry", .{@errorName(err)});
             self.compaction.noteFailure(self.nowNs(), err);
@@ -864,6 +872,7 @@ pub const Agent = struct {
 
     fn resetInjectDigests(self: *Agent) void {
         self.flags.cwd_seen = false;
+        self.flags.time_seen = false;
         self.flags.agents_context_files_seen = false;
         self.catalog_digests = .initFill(null);
         self.lua_hook_digests.map.clearRetainingCapacity();

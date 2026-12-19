@@ -363,16 +363,22 @@ fn buildRequest(
             try s.endObject();
         },
     }
-    if (params.response_format) |format| {
+    if (params.response_format != null or params.reasoning_effort.len > 0) {
         try s.objectField("output_config");
         try s.beginObject();
-        try s.objectField("format");
-        try s.beginObject();
-        try s.objectField("type");
-        try s.write("json_schema");
-        try s.objectField("schema");
-        try jsonx.writeRaw(&s, format.schema);
-        try s.endObject();
+        if (params.reasoning_effort.len > 0) {
+            try s.objectField("effort");
+            try s.write(params.reasoning_effort);
+        }
+        if (params.response_format) |format| {
+            try s.objectField("format");
+            try s.beginObject();
+            try s.objectField("type");
+            try s.write("json_schema");
+            try s.objectField("schema");
+            try jsonx.writeRaw(&s, format.schema);
+            try s.endObject();
+        }
         try s.endObject();
     }
     try jsonx.writeProviderOptions(&s, params.provider_options);
@@ -596,6 +602,7 @@ fn mapFinish(reason: []const u8) types.FinishReason {
     if (std.mem.eql(u8, reason, "end_turn")) return .stop;
     if (std.mem.eql(u8, reason, "tool_use")) return .tool_calls;
     if (std.mem.eql(u8, reason, "max_tokens")) return .length;
+    if (std.mem.eql(u8, reason, "model_context_window_exceeded")) return .length;
     if (std.mem.eql(u8, reason, "stop_sequence")) return .stop;
     return .other;
 }

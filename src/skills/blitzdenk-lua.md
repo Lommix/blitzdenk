@@ -358,6 +358,9 @@ the new text. `""` drops the input. Errors log and send the input unchanged.
 
 **Inject hook** (`blitz.hooks.inject`): `agent_type_id` is the type handle.
 Errors log and the step continues. The reminder precedes the user prompt.
+Set `digest = true` unless the text must repeat: without it the hook adds a
+user message after every tool batch, which can make a model stop early or drop
+its earlier reasoning.
 
 ```lua
 blitz.hooks.inject({

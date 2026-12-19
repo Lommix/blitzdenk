@@ -706,7 +706,7 @@
 ---@field vision? boolean
 ---replay reasoning text as reasoning_content (deepseek/glm style); defaults true, set false to opt out
 ---@field replay_reasoning? boolean
----model accepts the agent reasoning effort; defaults true, set false to opt out
+---model accepts the agent reasoning effort; defaults true, set false to opt out (required for Claude models without effort support, such as Haiku 4.5 and Sonnet 4.5)
 ---@field reasoning? boolean
 ---@field temperature? number
 ---@field max_tokens? integer

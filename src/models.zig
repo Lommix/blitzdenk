@@ -118,8 +118,18 @@ pub fn applyParams(params: ModelParams, effort: ?ReasoningEffort, reasoning: boo
             if (p.top_k) |value| opts.top_k = value;
             if (p.stop) |value| opts.stop_sequences = value;
             if (p.thinking) |value| opts.thinking = .{ .type = value.type, .budget_tokens = value.budget_tokens };
+            if (effort != ReasoningEffort.none) {
+                if (wire) |value| opts.reasoning_effort = value;
+            }
         },
     }
+}
+
+pub fn requiredOutputLimit(params: ModelParams) u32 {
+    return switch (params) {
+        .anthropic => |p| p.max_tokens,
+        .openai, .response => 0,
+    };
 }
 
 pub const Config = struct {

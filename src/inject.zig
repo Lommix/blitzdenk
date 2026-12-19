@@ -46,9 +46,6 @@ pub const InjectionsHooks = struct {
         var writer = std.Io.Writer.Allocating.init(alloc);
         var w = &writer.writer;
 
-        // applying standard name conventions for now
-        try w.print("<system-reminder>\n", .{});
-
         for (hooks) |cb| {
             var hook_w = std.Io.Writer.Allocating.init(alloc);
 
@@ -77,10 +74,9 @@ pub const InjectionsHooks = struct {
             }
         }
 
-        try w.print("</system-reminder>\n", .{});
-        try w.flush();
-
-        return w.toArrayList().items;
+        const body = writer.written();
+        if (body.len == 0) return null;
+        return try std.fmt.allocPrint(alloc, "<system-reminder>\n{s}</system-reminder>\n", .{body});
     }
 };
 
@@ -143,7 +139,8 @@ fn inject_agents_context(w: *std.Io.Writer, app: *r.app.App, agent: *r.agent.Age
     agent.flags.agents_context_files_seen = true;
 }
 
-fn inject_datetime_information(w: *std.Io.Writer, _: *r.app.App, _: *r.agent.Agent) !void {
+fn inject_datetime_information(w: *std.Io.Writer, _: *r.app.App, agent: *r.agent.Agent) !void {
+    if (agent.flags.time_seen and !agent.hasQueuedMessages()) return;
     var ts: std.posix.timespec = undefined;
     var tm: ct.struct_tm = undefined;
     if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) != 0 or ct.localtime_r(&ts.sec, &tm) == null) return;
@@ -151,6 +148,7 @@ fn inject_datetime_information(w: *std.Io.Writer, _: *r.app.App, _: *r.agent.Age
     const n = ct.strftime(&buf, buf.len, "%Y-%m-%d %H:%M:%S %Z", &tm);
     if (n == 0) return;
     try w.print("[TIME] {s}\n", .{buf[0..n]});
+    agent.flags.time_seen = true;
 }
 
 const skill_guideline_line = "Summaries only. If the user names a skill, or the task clearly matches one, `read` its path before taking task actions, then follow its full instructions.";
