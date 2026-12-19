@@ -230,8 +230,12 @@ rendered. Unknown agent ids raise.
 **History**: `history` and `history_since_checkpoint` rows can be large;
 read them outside render callbacks. The checkpoint moves on a new prompt or a
 queued user message and resets on session load, rewind, and compaction; a
-cancel keeps it. An unfinished tool exchange leaves model history but stays
-visible.
+cancel keeps it. After a cancel, finished tool results stay in model history
+and each unfinished call gets an error result.
+
+A run fails (`agent_failed`) with `OutputTruncated` when the answer hits the
+output token limit and `ContentFiltered` when the provider refuses. The partial
+answer stays in history; a retry continues it.
 
 **Task description**: set at spawn (`task`, or `description` on the agent
 tool). A prompted main agent starts empty; fill it from a hook. The `task` on

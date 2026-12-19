@@ -210,7 +210,8 @@ pub const Chat = struct {
         defer alloc.free(sse_text);
         if (!jsonx.sseHasData(sse_text)) return error.NetworkError;
         var final_ctx = model.StreamContext{ .emit = emitFinalTool, .emit_ctx = sctx };
-        return parseStream(alloc, sse_text, &final_ctx);
+        const result = try parseStream(alloc, sse_text, &final_ctx);
+        return result.requireFinished(alloc);
     }
 };
 
@@ -341,21 +342,23 @@ fn buildRequest(
             .image => image_count += 1,
             else => {},
         };
-        if (msg.text().len > 0 or image_count > 0) {
+        const text = try msg.joinedText(a);
+        defer a.free(text);
+        if (text.len > 0 or image_count > 0) {
             try s.beginObject();
             try s.objectField("role");
             try s.write(msg.role.string());
             try s.objectField("content");
             if (image_count == 0) {
-                try s.write(msg.text());
+                try s.write(text);
             } else {
                 try s.beginArray();
-                if (msg.text().len > 0) {
+                if (text.len > 0) {
                     try s.beginObject();
                     try s.objectField("type");
                     try s.write("input_text");
                     try s.objectField("text");
-                    try s.write(msg.text());
+                    try s.write(text);
                     try s.endObject();
                 }
                 for (msg.parts()) |part| switch (part) {
@@ -617,11 +620,26 @@ fn parseResponse(a: std.mem.Allocator, body: []const u8) !*model.GenerateResult 
     }
     if (root.object.get("status")) |v| {
         if (v == .string) {
-            if (std.mem.eql(u8, v.string, "incomplete")) result.finish_reason = .length;
+            if (std.mem.eql(u8, v.string, "incomplete")) result.finish_reason = incompleteReason(root);
             if (std.mem.eql(u8, v.string, "completed")) result.finish_reason = if (calls.items.len > 0) .tool_calls else .stop;
         }
     }
     return result;
+}
+
+fn incompleteReason(response: std.json.Value) types.FinishReason {
+    const details = response.object.get("incomplete_details") orelse return .length;
+    const reason = stringField(details, "reason") orelse return .length;
+    return if (std.mem.eql(u8, reason, "content_filter")) .content_filter else .length;
+}
+
+fn dropTrailingReasoning(a: std.mem.Allocator, parts: *std.ArrayList(types.Part)) void {
+    while (parts.getLastOrNull()) |part| {
+        var parsed = std.json.parseFromSlice(std.json.Value, a, part.provider_data.data, .{}) catch return;
+        defer parsed.deinit();
+        if (!std.mem.eql(u8, stringField(parsed.value, "type") orelse "", "reasoning")) return;
+        types.freePart(a, parts.pop().?);
+    }
 }
 
 fn parseUsage(root: std.json.Value) types.Usage {
@@ -780,13 +798,14 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
                     sctx.send(.{ .type = .tool_call_streaming_start, .tool_call_id = calls.items[calls.items.len - 1].id, .tool_name = calls.items[calls.items.len - 1].name });
                 }
             }
-        } else if (std.mem.eql(u8, etype.string, "response.completed")) {
+        } else if (std.mem.eql(u8, etype.string, "response.completed") or std.mem.eql(u8, etype.string, "response.incomplete")) {
+            result.finished = true;
             const response = event.object.get("response") orelse continue;
             if (response == .object) {
                 result.usage = parseUsage(response);
                 if (response.object.get("status")) |v| {
                     if (v == .string) {
-                        if (std.mem.eql(u8, v.string, "incomplete")) result.finish_reason = .length;
+                        if (std.mem.eql(u8, v.string, "incomplete")) result.finish_reason = incompleteReason(response);
                         if (std.mem.eql(u8, v.string, "completed")) {
                             result.finish_reason = if (calls.items.len > 0) .tool_calls else .stop;
                         }
@@ -802,6 +821,7 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
         sctx.send(.{ .type = .tool_call, .tool_call_id = tc.id, .tool_name = tc.name, .tool_input = tc.input });
     }
     result.tool_calls = try calls.toOwnedSlice(a);
+    if (result.finish_reason == .length) dropTrailingReasoning(a, &provider_parts);
     result.provider_parts = try provider_parts.toOwnedSlice(a);
     return result;
 }

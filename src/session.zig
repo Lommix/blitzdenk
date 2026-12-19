@@ -23,6 +23,7 @@ pub const WirePart = union(enum) {
     thinking: struct {
         text: []const u8,
         signature: ?[]const u8 = null,
+        redacted: bool = false,
     },
     image: WireImage,
     tool_call: struct {
@@ -57,7 +58,7 @@ fn decodeMessage(alloc: std.mem.Allocator, wire: WireMessage) !sdk.Message {
                 try sdk.reasoning.textFromDetails(alloc, signature)
             else
                 thinking.text;
-            try parts.append(alloc, .{ .reasoning = .{ .text = text, .signature = signature } });
+            try parts.append(alloc, .{ .reasoning = .{ .text = text, .signature = signature, .redacted = thinking.redacted } });
         },
         .image => |image| try parts.append(alloc, .{ .image = .{
             .url = try std.fmt.allocPrint(alloc, "data:{s};base64,{s}", .{ image.media_type, image.data }),
@@ -111,6 +112,7 @@ fn encodeMessage(alloc: std.mem.Allocator, message: sdk.Message) !WireMessage {
         .reasoning => |reasoning| try parts.append(alloc, .{ .thinking = .{
             .text = try util.sanitizeUtf8(alloc, reasoning.text),
             .signature = if (reasoning.signature.len > 0) reasoning.signature else null,
+            .redacted = reasoning.redacted,
         } }),
         .image => |image| try parts.append(alloc, .{ .image = try encodeImage(image) }),
         .tool_call => |call| try parts.append(alloc, .{ .tool_call = .{
@@ -702,7 +704,7 @@ test "assistant archive and display publish during a running tool and final answ
     try exerciseJournalRun(false);
 }
 
-test "live cancellation archives completed assistant and resets unfinished model exchange" {
+test "live cancellation archives completed assistant and answers unfinished tool calls" {
     try exerciseJournalRun(true);
 }
 
@@ -744,7 +746,7 @@ fn exerciseJournalRun(cancel: bool) !void {
     try std.testing.expect(!agent.task.?.isFinished());
     if (cancel) {
         agent.cancelAndWait();
-        try std.testing.expectEqual(@as(usize, 1), agent.history().len);
+        try std.testing.expectEqual(@as(usize, 3), agent.history().len);
     } else {
         fixture.finish_tool.set(rig.a.io);
         agent.task.?.wait();
@@ -755,7 +757,7 @@ fn exerciseJournalRun(cancel: bool) !void {
     const completed = (try r.session_store.load(arena.allocator(), rig.a.io, store.base, store.file_name.?)).?;
     try std.testing.expect(completed.problem == null);
     try std.testing.expectEqual(@as(usize, 0), completed.repairs.len);
-    try std.testing.expectEqual(@as(usize, if (cancel) 1 else 4), completed.save.chat.len);
+    try std.testing.expectEqual(@as(usize, if (cancel) 3 else 4), completed.save.chat.len);
     try std.testing.expectEqual(@as(usize, if (cancel) 1 else 2), completed.save.timeline.len);
     if (cancel) {
         try std.testing.expectEqual(ToolState.interrupted, completed.save.tool_status[0].state);

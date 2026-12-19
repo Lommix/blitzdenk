@@ -40,6 +40,8 @@ pub const GenerateResult = struct {
     reasoning_signature: []const u8 = "",
     tool_calls: []const types.ToolCall = &.{},
     provider_parts: []const types.Part = &.{},
+    ordered_content: ?[]const types.Part = null,
+    finished: bool = false,
     finish_reason: types.FinishReason = .other,
     usage: types.Usage = .{},
     response: types.ResponseMetadata = .{},
@@ -57,9 +59,20 @@ pub const GenerateResult = struct {
         alloc.free(self.tool_calls);
         for (self.provider_parts) |part| types.freePart(alloc, part);
         alloc.free(self.provider_parts);
+        if (self.ordered_content) |content| {
+            for (content) |part| types.freePart(alloc, part);
+            alloc.free(content);
+        }
         alloc.free(self.response.id);
         alloc.free(self.response.model);
         self.* = .{};
+    }
+
+    pub fn requireFinished(self: *GenerateResult, alloc: std.mem.Allocator) error{IncompleteStream}!*GenerateResult {
+        if (self.finished) return self;
+        self.deinit(alloc);
+        alloc.destroy(self);
+        return error.IncompleteStream;
     }
 };
 

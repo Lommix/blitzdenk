@@ -181,7 +181,8 @@ pub const Chat = struct {
         defer alloc.free(sse_text);
         if (!jsonx.sseHasData(sse_text)) return error.NetworkError;
         var final_ctx = model.StreamContext{ .emit = emitFinalTool, .emit_ctx = sctx };
-        return parseChatStream(alloc, sse_text, &final_ctx);
+        const result = try parseChatStream(alloc, sse_text, &final_ctx);
+        return result.requireFinished(alloc);
     }
 
     pub fn embedFn(
@@ -458,7 +459,10 @@ fn parseChatStreamImpl(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.
     while (it.next()) |line| {
         if (!std.mem.startsWith(u8, line, "data:")) continue;
         const data = std.mem.trim(u8, line["data:".len..], " ");
-        if (std.mem.eql(u8, data, "[DONE]")) break;
+        if (std.mem.eql(u8, data, "[DONE]")) {
+            result.finished = true;
+            break;
+        }
         if (data.len == 0) continue;
 
         var parsed = std.json.parseFromSlice(std.json.Value, a, data, .{}) catch continue;
@@ -485,7 +489,10 @@ fn parseChatStreamImpl(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.
         if (choice != .object) continue;
 
         if (choice.object.get("finish_reason")) |fr| {
-            if (fr == .string) result.finish_reason = mapFinish(fr.string);
+            if (fr == .string) {
+                result.finish_reason = mapFinish(fr.string);
+                result.finished = true;
+            }
         }
         if (choice.object.get("message")) |message| {
             if (message == .object) {

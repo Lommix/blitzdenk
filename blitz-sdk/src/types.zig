@@ -36,6 +36,7 @@ pub const Part = union(enum) {
     reasoning: struct {
         text: []const u8,
         signature: []const u8,
+        redacted: bool = false,
     },
     image: struct {
         url: []const u8,
@@ -113,6 +114,13 @@ pub const Message = struct {
             }
         }
         return "";
+    }
+
+    pub fn joinedText(self: Message, alloc: std.mem.Allocator) ![]u8 {
+        var joined: std.ArrayList(u8) = .empty;
+        errdefer joined.deinit(alloc);
+        for (self.parts()) |part| if (part == .text) try joined.appendSlice(alloc, part.text);
+        return joined.toOwnedSlice(alloc);
     }
 };
 

@@ -10,6 +10,8 @@ const log = std.log.scoped(.sdk_generate);
 const Message = types.Message;
 const GenerateOptions = options.GenerateOptions;
 
+const interrupted_call_output = "error: the call was interrupted before it returned a result. It may have run in part or not at all; check its effects before you rely on them or repeat it.";
+
 fn nowMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms));
 }
@@ -70,7 +72,10 @@ fn run(
     var history: std.ArrayList(Message) = .empty;
     var pending_exchange: ?usize = null;
     errdefer {
-        repairHistory(alloc, opts, &history, pending_exchange) catch {};
+        if (pending_exchange) |start| {
+            answerInterruptedCalls(alloc, opts, &history, start) catch
+                dropExchange(alloc, opts, &history, start) catch {};
+        }
         if (opts.hooks.on_checkpoint) |hook| hook(opts.hooks.on_checkpoint_ctx, history.items);
         for (history.items) |msg| types.freeMessage(alloc, msg);
         history.deinit(alloc);
@@ -227,10 +232,11 @@ fn run(
         try notifyHistory(opts, .append, history.items[history.items.len - 1 ..]);
         const assistant_msg = history.items[history.items.len - 1];
 
-        const execute_tools = has_tools and step_no < opts.max_steps;
-        if (has_tools and !execute_tools) exhausted = true;
+        const steps_left = step_no < opts.max_steps;
+        const execute_tools = has_tools and steps_left and result.finish_reason != .content_filter;
+        if (has_tools and !steps_left) exhausted = true;
         const tool_results: []types.ToolResult = if (execute_tools)
-            try executeTools(alloc, io, opts, result.tool_calls, step_no, &history)
+            try executeTools(alloc, io, opts, result.tool_calls, step_no, result.finish_reason, &history)
         else
             &.{};
         if (execute_tools) pending_exchange = null;
@@ -286,7 +292,7 @@ fn run(
         if (!execute_tools or should_stop) break;
     }
 
-    try repairHistory(alloc, opts, &history, pending_exchange);
+    if (pending_exchange) |start| try dropExchange(alloc, opts, &history, start);
     pending_exchange = null;
 
     var text: std.ArrayList(u8) = .empty;
@@ -350,7 +356,11 @@ fn clonePart(alloc: std.mem.Allocator, value: types.Part) !types.Part {
         .reasoning => |reasoning| blk: {
             const text = try alloc.dupe(u8, reasoning.text);
             errdefer alloc.free(text);
-            break :blk types.Part.reasoningPart(text, try alloc.dupe(u8, reasoning.signature));
+            break :blk .{ .reasoning = .{
+                .text = text,
+                .signature = try alloc.dupe(u8, reasoning.signature),
+                .redacted = reasoning.redacted,
+            } };
         },
         .image => |image| blk: {
             const url = try alloc.dupe(u8, image.url);
@@ -420,6 +430,10 @@ fn assistantParts(alloc: std.mem.Allocator, result: *const model.GenerateResult)
         for (parts.items) |part| types.freePart(alloc, part);
         parts.deinit(alloc);
     }
+    if (result.ordered_content) |content| {
+        for (content) |part| try parts.append(alloc, try clonePart(alloc, part));
+        return parts.toOwnedSlice(alloc);
+    }
     if (result.text.len > 0) {
         const text = try alloc.dupe(u8, result.text);
         errdefer alloc.free(text);
@@ -445,16 +459,6 @@ fn assistantParts(alloc: std.mem.Allocator, result: *const model.GenerateResult)
     return parts.toOwnedSlice(alloc);
 }
 
-fn assistantReasoning(msg: Message) []const u8 {
-    for (msg.parts()) |part| {
-        switch (part) {
-            .reasoning => |reasoning| return reasoning.text,
-            else => {},
-        }
-    }
-    return "";
-}
-
 fn makeStepResult(
     alloc: std.mem.Allocator,
     number: usize,
@@ -468,8 +472,8 @@ fn makeStepResult(
         .usage = result.usage,
     };
     errdefer step.deinit(alloc);
-    step.text = try alloc.dupe(u8, assistant_msg.text());
-    step.reasoning = try alloc.dupe(u8, assistantReasoning(assistant_msg));
+    step.text = try alloc.dupe(u8, result.text);
+    step.reasoning = try alloc.dupe(u8, result.reasoning);
     step.tool_calls = try cloneStepToolCalls(alloc, assistant_msg);
     step.tool_results = try cloneStepToolResults(alloc, tool_results);
     step.response.id = try alloc.dupe(u8, result.response.id);
@@ -583,6 +587,7 @@ fn executeTools(
     opts: GenerateOptions,
     calls: []const types.ToolCall,
     step: usize,
+    finish_reason: types.FinishReason,
     history: *std.ArrayList(Message),
 ) ![]types.ToolResult {
     const results = try alloc.alloc(types.ToolResult, calls.len);
@@ -594,7 +599,7 @@ fn executeTools(
 
     if (opts.sequential_tool_execution or calls.len == 1) {
         for (calls, 0..) |tc, i| {
-            results[i] = try executeOne(alloc, io, opts, tc, step);
+            results[i] = try executeOne(alloc, io, opts, tc, step, finish_reason);
             completed = i + 1;
             try appendToolResult(alloc, opts, history, results[i]);
         }
@@ -602,8 +607,8 @@ fn executeTools(
         const Job = struct {
             result: types.ToolResult,
 
-            fn run(a: std.mem.Allocator, io_: std.Io, options_: GenerateOptions, call_: types.ToolCall, step_: usize) anyerror!@This() {
-                const result_ = executeOne(a, io_, options_, call_, step_) catch |err| {
+            fn run(a: std.mem.Allocator, io_: std.Io, options_: GenerateOptions, call_: types.ToolCall, step_: usize, finish_reason_: types.FinishReason) anyerror!@This() {
+                const result_ = executeOne(a, io_, options_, call_, step_, finish_reason_) catch |err| {
                     if (err == error.Canceled) return err;
                     return .{ .result = .{
                         .tool_call_id = try a.dupe(u8, call_.id),
@@ -621,11 +626,14 @@ fn executeTools(
         var spawned: usize = 0;
         var awaited: usize = 0;
         errdefer for (futures[awaited..spawned]) |*future| {
-            if (future.cancel(io)) |job| freeToolResults(alloc, &.{job.result}) else |_| {}
+            if (future.cancel(io)) |job| {
+                appendToolResult(alloc, opts, history, job.result) catch {};
+                freeToolResults(alloc, &.{job.result});
+            } else |_| {}
         };
         while (awaited < calls.len) {
             while (spawned < calls.len and spawned - awaited < parallel) : (spawned += 1) {
-                futures[spawned] = std.Io.async(io, Job.run, .{ alloc, io, opts, calls[spawned], step });
+                futures[spawned] = std.Io.async(io, Job.run, .{ alloc, io, opts, calls[spawned], step, finish_reason });
             }
             const job = try futures[awaited].await(io);
             results[awaited] = job.result;
@@ -644,6 +652,7 @@ fn executeOne(
     opts: GenerateOptions,
     call: types.ToolCall,
     step: usize,
+    finish_reason: types.FinishReason,
 ) !types.ToolResult {
     if (opts.cancellation) |token| try token.check();
     const started = nowMs(io);
@@ -666,7 +675,7 @@ fn executeOne(
 
     for (opts.tools) |tool| {
         if (!std.mem.eql(u8, tool.name, call.name)) continue;
-        const arguments = toolArguments(a, call.input) catch |err| {
+        const arguments = toolArguments(a, call.input, finish_reason) catch |err| {
             err_buf = std.fmt.allocPrint(a, "error: tool call arguments are not a valid JSON object ({s}); the call did not run. Re-issue it with complete JSON arguments.", .{@errorName(err)}) catch "";
             output = if (err_buf.len > 0) err_buf else "error: tool call arguments are not a valid JSON object; the call did not run";
             exec_err = err;
@@ -693,7 +702,7 @@ fn executeOne(
         }
         break;
     }
-    if (opts.cancellation) |token| try token.check();
+    if (exec_err != null) if (opts.cancellation) |token| try token.check();
 
     const id = try a.dupe(u8, call.id);
     errdefer a.free(id);
@@ -730,8 +739,8 @@ fn executeOne(
     };
 }
 
-fn toolArguments(a: std.mem.Allocator, input: []const u8) ![]const u8 {
-    if (std.mem.trim(u8, input, " \t\r\n").len == 0) return "{}";
+fn toolArguments(a: std.mem.Allocator, input: []const u8, finish_reason: types.FinishReason) ![]const u8 {
+    if (std.mem.trim(u8, input, " \t\r\n").len == 0) return if (finish_reason == .length) error.ArgumentsTruncated else "{}";
     var parsed = try std.json.parseFromSlice(std.json.Value, a, input, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.ArgumentsNotAnObject;
@@ -849,10 +858,32 @@ fn appendToolResult(alloc: std.mem.Allocator, opts: GenerateOptions, history: *s
     try notifyHistory(opts, .append, history.items[start..]);
 }
 
-fn repairHistory(alloc: std.mem.Allocator, opts: GenerateOptions, history: *std.ArrayList(Message), pending_exchange: ?usize) !void {
-    if (pending_exchange) |cut| {
-        try notifyHistory(opts, .interrupted_exchange, history.items[0..cut]);
-        for (history.items[cut..]) |message| types.freeMessage(alloc, message);
-        history.shrinkRetainingCapacity(cut);
+fn answerInterruptedCalls(alloc: std.mem.Allocator, opts: GenerateOptions, history: *std.ArrayList(Message), start: usize) !void {
+    for (history.items[start].content) |part| {
+        const call = switch (part) {
+            .tool_call => |call| call,
+            else => continue,
+        };
+        if (hasToolResult(history.items[start + 1 ..], call.id)) continue;
+        try appendToolMessages(alloc, history, &.{.{
+            .tool_call_id = call.id,
+            .tool_name = call.name,
+            .output = interrupted_call_output,
+            .is_error = true,
+        }});
     }
+    try notifyHistory(opts, .interrupted_exchange, history.items);
+}
+
+fn hasToolResult(messages: []const Message, call_id: []const u8) bool {
+    for (messages) |message| for (message.parts()) |part| {
+        if (part == .tool_result and std.mem.eql(u8, part.tool_result.id, call_id)) return true;
+    };
+    return false;
+}
+
+fn dropExchange(alloc: std.mem.Allocator, opts: GenerateOptions, history: *std.ArrayList(Message), start: usize) !void {
+    try notifyHistory(opts, .interrupted_exchange, history.items[0..start]);
+    for (history.items[start..]) |message| types.freeMessage(alloc, message);
+    history.shrinkRetainingCapacity(start);
 }

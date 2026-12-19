@@ -177,7 +177,8 @@ pub const Chat = struct {
         defer alloc.free(sse_text);
         if (!jsonx.sseHasData(sse_text)) return error.NetworkError;
         var final_ctx = model.StreamContext{ .emit = emitFinalTool, .emit_ctx = sctx };
-        return openai.parseChatStream(alloc, sse_text, &final_ctx);
+        const result = try openai.parseChatStream(alloc, sse_text, &final_ctx);
+        return result.requireFinished(alloc);
     }
 
     fn embedFn(

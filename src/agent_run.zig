@@ -225,6 +225,15 @@ pub const RunTask = struct {
             };
             return;
         };
+        if (incompleteFailure(&result)) |err| {
+            defer result.deinit(self.alloc);
+            self.failure = err;
+            onCheckpoint(self, result.messages);
+            self.queue.append(.{ .failed = err }) catch |queue_err| {
+                log.err("dropped incomplete response event {s}: {s}", .{ @errorName(err), @errorName(queue_err) });
+            };
+            return;
+        }
         const owned = self.alloc.create(sdk.TextResult) catch {
             result.deinit(self.alloc);
             self.queue.append(.{ .failed = error.OutOfMemory }) catch |err| {
@@ -236,6 +245,14 @@ pub const RunTask = struct {
         self.result = owned;
         self.queue.append(.{ .complete = owned }) catch |err| {
             log.err("dropped stream completion event: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn incompleteFailure(result: *const sdk.TextResult) ?anyerror {
+        return switch (result.finish_reason) {
+            .content_filter => error.ContentFiltered,
+            .length => if (result.tool_calls.len == 0) error.OutputTruncated else null,
+            else => null,
         };
     }
 
@@ -456,6 +473,7 @@ fn clonePart(alloc: std.mem.Allocator, value: sdk.Part) !sdk.Part {
         .reasoning => |reasoning| .{ .reasoning = .{
             .text = try alloc.dupe(u8, reasoning.text),
             .signature = try alloc.dupe(u8, reasoning.signature),
+            .redacted = reasoning.redacted,
         } },
         .image => |image| .{ .image = .{
             .url = try alloc.dupe(u8, image.url),

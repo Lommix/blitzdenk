@@ -62,6 +62,13 @@ const ModelSettings = struct {
     params: models.ModelParams,
 };
 
+const resume_answer_note =
+    \\<system-reminder>
+    \\Continue from the point where your last response stopped. Do not repeat it.
+    \\</system-reminder>
+    \\
+;
+
 pub const Catalog = enum { skill, capability, mcp, agent };
 
 pub const Flags = struct {
@@ -500,7 +507,7 @@ pub const Agent = struct {
         } else {
             const has_checkpoint = checkpoint != null;
             if (checkpoint) |owned| self.adoptMessages(owned);
-            const blocked_retry = failure != null and failure.? != error.Canceled and self.contextNearLimit();
+            const blocked_retry = failure != null and failure.? != error.Canceled and failure.? != error.ContentFiltered and self.contextNearLimit();
             if ((is_overflow or blocked_retry) and !self.flags.overflow_recovery and has_checkpoint) {
                 self.flags.overflow_recovery = true;
                 self.clearProviderBasis();
@@ -527,7 +534,7 @@ pub const Agent = struct {
         if (failure == error.Canceled) return true;
         if (failure == error.EmptyToolCalls) return self.retry_count == 0;
         if (self.contextNearLimit()) return false;
-        if (failure == error.NetworkError or failure == error.Timeout) return true;
+        if (failure == error.NetworkError or failure == error.Timeout or failure == error.IncompleteStream) return true;
         if (failure != error.RateLimited and failure != error.ApiError) return false;
         return self.last_provider_retryable;
     }
@@ -688,13 +695,16 @@ pub const Agent = struct {
             null;
         self.injection_mutex.lockUncancelable(self.io);
         defer self.injection_mutex.unlock(self.io);
-        if (self.queued_messages.items.len == 0 and reminder == null) {
+        const visible = if (replace or base.len > 0) base else info.messages;
+        const resumes_answer = self.queued_messages.items.len == 0 and visible.len > 0 and visible[visible.len - 1].role == .assistant;
+        if (self.queued_messages.items.len == 0 and reminder == null and !resumes_answer) {
             return .{ .messages = base, .replace = replace, .replacement_kind = replacement_kind, .tools = refreshed_tools };
         }
         const alloc = self.step_arena.allocator();
-        const combined = try alloc.alloc(sdk.Message, base.len + @intFromBool(reminder != null) + self.queued_messages.items.len);
+        const combined = try alloc.alloc(sdk.Message, base.len + @intFromBool(reminder != null) + @intFromBool(resumes_answer) + self.queued_messages.items.len);
         @memcpy(combined[0..base.len], base);
         if (reminder) |text| combined[base.len] = sdk.UserMessage(text);
+        if (resumes_answer) combined[combined.len - 1] = sdk.UserMessage(resume_answer_note);
         const queued = try agent_run.cloneMessages(alloc, self.queued_messages.items);
         @memcpy(combined[combined.len - queued.len ..], queued);
         self.queued_messages.clearRetainingCapacity();

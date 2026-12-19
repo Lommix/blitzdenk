@@ -39,6 +39,11 @@ fn sameBlock(a: std.json.Value, b: std.json.Value) bool {
     return true;
 }
 
+pub fn isDetails(signature: []const u8) bool {
+    const trimmed = std.mem.trim(u8, signature, " \t\r\n");
+    return trimmed.len > 0 and (trimmed[0] == '[' or trimmed[0] == '{');
+}
+
 pub fn normalizeDetails(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '[') return alloc.dupe(u8, raw);

@@ -149,7 +149,7 @@ pub fn buildChatRequest(
             for (msg.parts()) |part| switch (part) {
                 .reasoning => |reasoning| {
                     try reasoning_text.appendSlice(a, reasoning.text);
-                    if (reasoning.signature.len > 0) reasoning_signature = reasoning.signature;
+                    if (@import("../reasoning.zig").isDetails(reasoning.signature)) reasoning_signature = reasoning.signature;
                 },
                 else => {},
             };
@@ -514,8 +514,7 @@ pub fn reportStreamError(a: std.mem.Allocator, options: RequestOptions, body: []
     };
     const failed = root.get("error") != null or
         std.mem.eql(u8, event_type, "error") or
-        std.mem.eql(u8, event_type, "response.failed") or
-        std.mem.eql(u8, event_type, "response.incomplete");
+        std.mem.eql(u8, event_type, "response.failed");
     if (!failed) return null;
     const context_overflow = errors.isOverflow(body);
     const retryable = std.ascii.findIgnoreCase(body, "rate_limit") != null or

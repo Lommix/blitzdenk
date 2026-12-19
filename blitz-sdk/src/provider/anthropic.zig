@@ -5,10 +5,17 @@ const model = @import("../model.zig");
 const types = @import("../types.zig");
 const auth = @import("../auth.zig");
 const jsonx = @import("jsonx.zig");
+const reasoning_mod = @import("../reasoning.zig");
+const options_mod = @import("../options.zig");
+const log = std.log.scoped(.sdk_anthropic);
 
 pub const default_base_url = "https://api.anthropic.com/v1";
 pub const api_key_env = "ANTHROPIC_API_KEY";
 pub const api_version = "2023-06-01";
+
+const beta_header = "anthropic-beta";
+const binding_controls_beta = "thinking-binding-controls-2026-08-01";
+const prefix_mismatch_message = "bound to a different conversation";
 
 pub const Options = struct {
     api_key: ?[]const u8 = null,
@@ -28,6 +35,7 @@ pub const Chat = struct {
     rate_limit: u32,
     session_key_header: []const u8,
     client: ?*std.http.Client = null,
+    drop_mismatched_thinking: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, model_id: []const u8, opts: Options) !Chat {
         const key = opts.api_key orelse auth.resolveKey(opts.env, api_key_env) orelse "";
@@ -84,6 +92,30 @@ pub const Chat = struct {
     fn modelId(ctx: *anyopaque) []const u8 {
         const self: *Chat = @ptrCast(@alignCast(ctx));
         return self.model_id;
+    }
+
+    fn requestHeaders(self: *Chat, a: std.mem.Allocator, params: model.GenerateParams) ![]std.http.Header {
+        if (!self.dropsMismatchedThinking(params)) return self.authHeaders(a, params.headers, params.cache_key);
+        var betas: std.ArrayList(u8) = .empty;
+        defer betas.deinit(a);
+        var headers: std.ArrayList(std.http.Header) = .empty;
+        defer headers.deinit(a);
+        for ([_][]const std.http.Header{ self.extra_headers, params.headers }) |group| for (group) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, beta_header)) {
+                try betas.print(a, "{s},", .{header.value});
+            } else {
+                try headers.append(a, header);
+            }
+        };
+        try betas.appendSlice(a, binding_controls_beta);
+        try headers.append(a, .{ .name = beta_header, .value = betas.items });
+        var base = self.*;
+        base.extra_headers = &.{};
+        return base.authHeaders(a, headers.items, params.cache_key);
+    }
+
+    fn dropsMismatchedThinking(self: *const Chat, params: model.GenerateParams) bool {
+        return self.drop_mismatched_thinking and thinksAdaptively(params);
     }
 
     fn authHeaders(self: *Chat, a: std.mem.Allocator, request_headers: []const std.http.Header, cache_key: ?[]const u8) ![]std.http.Header {
@@ -145,9 +177,9 @@ pub const Chat = struct {
     ) anyerror!*model.GenerateResult {
         const self: *Chat = @ptrCast(@alignCast(ctx));
 
-        const body = try buildRequest(alloc, self.model_id, params, false);
+        const body = try buildRequest(alloc, self.model_id, params, false, self.dropsMismatchedThinking(params));
         defer alloc.free(body);
-        const headers = try self.authHeaders(alloc, params.headers, params.cache_key);
+        const headers = try self.requestHeaders(alloc, params);
         defer auth.freeHeaders(alloc, headers);
         const url = try std.fmt.allocPrint(alloc, "{s}/messages", .{self.base_url});
         defer alloc.free(url);
@@ -166,21 +198,70 @@ pub const Chat = struct {
         sctx: *model.StreamContext,
     ) anyerror!*model.GenerateResult {
         const self: *Chat = @ptrCast(@alignCast(ctx));
-        const body = try buildRequest(alloc, self.model_id, params, true);
+        const request_options = requestOptions(self, params);
+        if (self.drop_mismatched_thinking or !thinksAdaptively(params)) {
+            return self.streamOnce(alloc, io, params, client, max_retries, sctx, request_options);
+        }
+        var detector = MismatchDetector{ .inner = request_options };
+        return self.streamOnce(alloc, io, params, client, max_retries, sctx, detector.options()) catch |err| {
+            if (!detector.mismatched) return err;
+            log.warn("replayed thinking no longer matches the conversation; the API drops it from now on", .{});
+            self.drop_mismatched_thinking = true;
+            return self.streamOnce(alloc, io, params, client, max_retries, sctx, request_options);
+        };
+    }
+
+    fn streamOnce(
+        self: *Chat,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        params: model.GenerateParams,
+        client: ?*std.http.Client,
+        max_retries: u32,
+        sctx: *model.StreamContext,
+        request_options: jsonx.RequestOptions,
+    ) !*model.GenerateResult {
+        const body = try buildRequest(alloc, self.model_id, params, true, self.dropsMismatchedThinking(params));
         defer alloc.free(body);
-        const headers = try self.authHeaders(alloc, params.headers, params.cache_key);
+        const headers = try self.requestHeaders(alloc, params);
         defer auth.freeHeaders(alloc, headers);
         const url = try std.fmt.allocPrint(alloc, "{s}/messages", .{self.base_url});
         defer alloc.free(url);
-        const request_options = requestOptions(self, params);
         var live = LiveStream{ .alloc = alloc, .sctx = sctx, .options = request_options };
         const sse_text = try jsonx.postSseWithRetry(alloc, io, client orelse try self.ensureClient(io), url, body, headers, max_retries, request_options, &live, emitLiveEvent);
         defer alloc.free(sse_text);
         if (!jsonx.sseHasData(sse_text)) return error.NetworkError;
         var final_ctx = model.StreamContext{ .emit = emitFinalTool, .emit_ctx = sctx };
-        return parseStream(alloc, sse_text, &final_ctx);
+        const result = try parseStream(alloc, sse_text, &final_ctx);
+        return result.requireFinished(alloc);
     }
 };
+
+const MismatchDetector = struct {
+    inner: jsonx.RequestOptions,
+    mismatched: bool = false,
+
+    fn options(self: *MismatchDetector) jsonx.RequestOptions {
+        var observed = self.inner;
+        observed.on_provider_error = observe;
+        observed.on_provider_error_ctx = self;
+        return observed;
+    }
+
+    fn observe(ctx: ?*anyopaque, info: options_mod.ProviderErrorInfo) void {
+        const self: *MismatchDetector = @ptrCast(@alignCast(ctx.?));
+        if (info.status_code == 400 and std.mem.indexOf(u8, info.response_body, prefix_mismatch_message) != null) {
+            self.mismatched = true;
+            return;
+        }
+        if (self.inner.on_provider_error) |callback| callback(self.inner.on_provider_error_ctx, info);
+    }
+};
+
+fn thinksAdaptively(params: model.GenerateParams) bool {
+    const thinking = params.thinking orelse return true;
+    return std.mem.eql(u8, thinking.type, "adaptive");
+}
 
 fn requestOptions(self: *const Chat, params: model.GenerateParams) jsonx.RequestOptions {
     return .{
@@ -216,7 +297,15 @@ fn emitLiveEvent(ctx: ?*anyopaque, data: []const u8) !void {
     const event = try std.fmt.allocPrint(live.alloc, "data: {s}\n", .{data});
     defer live.alloc.free(event);
     var event_ctx = model.StreamContext{ .emit = emitLive, .emit_ctx = live.sctx };
-    const result = try parseStream(live.alloc, event, &event_ctx);
+    const result = parseStream(live.alloc, event, &event_ctx) catch |err| {
+        if (err == error.ContextOverflow) if (live.options.on_provider_error) |callback| callback(live.options.on_provider_error_ctx, .{
+            .status_code = 0,
+            .response_body = data,
+            .is_retryable = false,
+            .context_overflow = true,
+        });
+        return err;
+    };
     defer live.alloc.destroy(result);
     defer result.deinit(live.alloc);
 }
@@ -226,6 +315,7 @@ fn buildRequest(
     model_id: []const u8,
     params: model.GenerateParams,
     stream: bool,
+    drop_mismatched_thinking: bool,
 ) ![]const u8 {
     var invalid_inputs: std.StringHashMapUnmanaged(void) = .empty;
     defer invalid_inputs.deinit(a);
@@ -275,7 +365,12 @@ fn buildRequest(
     }
     try s.endArray();
 
-    const thinking_type: []const u8 = if (params.thinking) |t| (if (t.type.len > 0) t.type else "enabled") else "";
+    const thinking_type: []const u8 = if (params.thinking) |t|
+        (if (t.type.len > 0) t.type else "enabled")
+    else if (drop_mismatched_thinking)
+        "adaptive"
+    else
+        "";
     const thinking_on = thinking_type.len > 0 and !std.mem.eql(u8, thinking_type, "disabled");
     const manual_thinking = std.mem.eql(u8, thinking_type, "enabled");
     var max_tokens: u32 = if (params.max_output_tokens > 0) params.max_output_tokens else 4096;
@@ -308,7 +403,7 @@ fn buildRequest(
         try s.objectField("stop_sequences");
         try s.write(params.stop_sequences);
     }
-    if (params.thinking) |_| {
+    if (thinking_type.len > 0) {
         try s.objectField("thinking");
         try s.beginObject();
         try s.objectField("type");
@@ -316,6 +411,13 @@ fn buildRequest(
         if (manual_thinking) {
             try s.objectField("budget_tokens");
             try s.write(budget);
+        }
+        if (drop_mismatched_thinking) {
+            try s.objectField("block_binding");
+            try s.beginObject();
+            try s.objectField("prefix_mismatch_behavior");
+            try s.write("drop_block");
+            try s.endObject();
         }
         try s.endObject();
     }
@@ -444,14 +546,19 @@ fn writeContent(s: *std.json.Stringify, msg: types.Message, invalid_inputs: *con
                 try s.endObject();
             },
             .reasoning => |reasoning| {
+                if (!isReplayable(part)) continue;
                 try s.beginObject();
                 try s.objectField("type");
-                try s.write("thinking");
-                try s.objectField("thinking");
-                try s.write(reasoning.text);
-                try s.objectField("signature");
+                if (reasoning.redacted) {
+                    try s.write("redacted_thinking");
+                    try s.objectField("data");
+                } else {
+                    try s.write("thinking");
+                    try s.objectField("thinking");
+                    try s.write(reasoning.text);
+                    try s.objectField("signature");
+                }
                 try s.write(reasoning.signature);
-                if (cache and last == i) try writeCacheControl(s, ttl);
                 try s.endObject();
             },
             .image => try writeImageBlock(s, part, cache and last == i, ttl),
@@ -493,12 +600,95 @@ fn isJsonObject(a: std.mem.Allocator, value: []const u8) bool {
 }
 
 fn hasContent(msg: types.Message) bool {
-    for (msg.parts()) |part| switch (part) {
-        .tool_call, .tool_result, .text, .reasoning, .image => return true,
-        else => {},
-    };
+    for (msg.parts()) |part| if (isReplayable(part)) return true;
     return false;
 }
+
+fn isReplayable(part: types.Part) bool {
+    return switch (part) {
+        .tool_call, .tool_result, .text, .image => true,
+        .reasoning => |reasoning| !reasoning_mod.isDetails(reasoning.signature) and
+            (reasoning.signature.len > 0 or (reasoning.text.len > 0 and !reasoning.redacted)),
+        .file, .provider_data => false,
+    };
+}
+
+const ContentBlocks = struct {
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayList(Block) = .empty,
+
+    const Kind = enum { text, thinking, redacted_thinking, tool_use };
+    const Block = struct {
+        kind: Kind,
+        text: std.ArrayList(u8) = .empty,
+        signature: std.ArrayList(u8) = .empty,
+    };
+
+    fn init(a: std.mem.Allocator) ContentBlocks {
+        return .{ .arena = std.heap.ArenaAllocator.init(a) };
+    }
+
+    fn deinit(self: *ContentBlocks) void {
+        self.arena.deinit();
+    }
+
+    fn open(self: *ContentBlocks, kind: Kind) !void {
+        try self.items.append(self.arena.allocator(), .{ .kind = kind });
+    }
+
+    fn current(self: *ContentBlocks, kind: Kind) !*Block {
+        if (self.items.items.len == 0 or self.items.items[self.items.items.len - 1].kind != kind) try self.open(kind);
+        return &self.items.items[self.items.items.len - 1];
+    }
+
+    fn appendText(self: *ContentBlocks, kind: Kind, value: []const u8) !void {
+        const block = try self.current(kind);
+        try block.text.appendSlice(self.arena.allocator(), value);
+    }
+
+    fn appendSignature(self: *ContentBlocks, kind: Kind, value: []const u8) !void {
+        const block = try self.current(kind);
+        try block.signature.appendSlice(self.arena.allocator(), value);
+    }
+
+    fn toParts(self: *const ContentBlocks, a: std.mem.Allocator, calls: []const types.ToolCall, finish_reason: types.FinishReason) ![]const types.Part {
+        var blocks = self.items.items;
+        if (finish_reason == .length) while (blocks.len > 0) {
+            const kind = blocks[blocks.len - 1].kind;
+            if (kind != .thinking and kind != .redacted_thinking) break;
+            blocks.len -= 1;
+        };
+        var parts: std.ArrayList(types.Part) = .empty;
+        errdefer {
+            for (parts.items) |part| types.freePart(a, part);
+            parts.deinit(a);
+        }
+        try parts.ensureTotalCapacity(a, blocks.len);
+        var next_call: usize = 0;
+        for (blocks) |block| switch (block.kind) {
+            .text => if (block.text.items.len > 0) parts.appendAssumeCapacity(types.Part.textPart(try a.dupe(u8, block.text.items))),
+            .thinking, .redacted_thinking => {
+                const text = try a.dupe(u8, block.text.items);
+                errdefer a.free(text);
+                parts.appendAssumeCapacity(.{ .reasoning = .{
+                    .text = text,
+                    .signature = try a.dupe(u8, block.signature.items),
+                    .redacted = block.kind == .redacted_thinking,
+                } });
+            },
+            .tool_use => {
+                const call = calls[next_call];
+                next_call += 1;
+                const id = try a.dupe(u8, call.id);
+                errdefer a.free(id);
+                const name = try a.dupe(u8, call.name);
+                errdefer a.free(name);
+                parts.appendAssumeCapacity(types.Part.toolCallPart(id, name, try a.dupe(u8, call.input)));
+            },
+        };
+        return parts.toOwnedSlice(a);
+    }
+};
 
 fn cacheTargetIndex(msg: types.Message) ?usize {
     var index = msg.parts().len;
@@ -538,6 +728,8 @@ fn parseResponse(a: std.mem.Allocator, body: []const u8) !*model.GenerateResult 
         }
         calls.deinit(a);
     }
+    var blocks = ContentBlocks.init(a);
+    defer blocks.deinit();
 
     if (root.object.get("content")) |content| {
         if (content == .array) {
@@ -546,18 +738,28 @@ fn parseResponse(a: std.mem.Allocator, body: []const u8) !*model.GenerateResult 
                 const btype = block.object.get("type") orelse continue;
                 if (btype != .string) continue;
                 if (std.mem.eql(u8, btype.string, "text")) {
+                    try blocks.open(.text);
                     if (block.object.get("text")) |t| {
-                        if (t == .string) try text.appendSlice(a, t.string);
+                        if (t == .string) {
+                            try text.appendSlice(a, t.string);
+                            try blocks.appendText(.text, t.string);
+                        }
                     }
                 } else if (std.mem.eql(u8, btype.string, "thinking")) {
+                    try blocks.open(.thinking);
                     if (block.object.get("thinking")) |t| {
-                        if (t == .string) try reasoning.appendSlice(a, t.string);
+                        if (t == .string) {
+                            try reasoning.appendSlice(a, t.string);
+                            try blocks.appendText(.thinking, t.string);
+                        }
                     }
                     if (block.object.get("signature")) |signature| {
-                        if (signature == .string) {
-                            a.free(result.reasoning_signature);
-                            result.reasoning_signature = try a.dupe(u8, signature.string);
-                        }
+                        if (signature == .string) try blocks.appendSignature(.thinking, signature.string);
+                    }
+                } else if (std.mem.eql(u8, btype.string, "redacted_thinking")) {
+                    try blocks.open(.redacted_thinking);
+                    if (block.object.get("data")) |payload| {
+                        if (payload == .string) try blocks.appendSignature(.redacted_thinking, payload.string);
                     }
                 } else if (std.mem.eql(u8, btype.string, "tool_use")) {
                     var id: []const u8 = "";
@@ -577,6 +779,7 @@ fn parseResponse(a: std.mem.Allocator, body: []const u8) !*model.GenerateResult 
                         .name = try a.dupe(u8, name),
                         .input = input,
                     });
+                    try blocks.open(.tool_use);
                 }
             }
         }
@@ -586,8 +789,9 @@ fn parseResponse(a: std.mem.Allocator, body: []const u8) !*model.GenerateResult 
     result.tool_calls = try calls.toOwnedSlice(a);
 
     if (root.object.get("stop_reason")) |sr| {
-        if (sr == .string) result.finish_reason = mapFinish(sr.string);
+        if (sr == .string) result.finish_reason = try mapFinish(sr.string);
     }
+    result.ordered_content = try blocks.toParts(a, result.tool_calls, result.finish_reason);
     result.usage = parseUsage(root);
     if (root.object.get("id")) |v| {
         if (v == .string) result.response.id = try a.dupe(u8, v.string);
@@ -598,11 +802,12 @@ fn parseResponse(a: std.mem.Allocator, body: []const u8) !*model.GenerateResult 
     return result;
 }
 
-fn mapFinish(reason: []const u8) types.FinishReason {
+fn mapFinish(reason: []const u8) error{ContextOverflow}!types.FinishReason {
+    if (std.mem.eql(u8, reason, "model_context_window_exceeded")) return error.ContextOverflow;
     if (std.mem.eql(u8, reason, "end_turn")) return .stop;
     if (std.mem.eql(u8, reason, "tool_use")) return .tool_calls;
     if (std.mem.eql(u8, reason, "max_tokens")) return .length;
-    if (std.mem.eql(u8, reason, "model_context_window_exceeded")) return .length;
+    if (std.mem.eql(u8, reason, "refusal")) return .content_filter;
     if (std.mem.eql(u8, reason, "stop_sequence")) return .stop;
     return .other;
 }
@@ -639,8 +844,8 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
     errdefer text.deinit(a);
     var reasoning: std.ArrayList(u8) = .empty;
     errdefer reasoning.deinit(a);
-    var reasoning_signature: []const u8 = "";
-    errdefer a.free(reasoning_signature);
+    var blocks = ContentBlocks.init(a);
+    defer blocks.deinit();
     var calls: std.ArrayList(types.ToolCall) = .empty;
     errdefer {
         for (calls.items) |tc| {
@@ -669,7 +874,17 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
             const block = event.object.get("content_block") orelse continue;
             if (block == .object) {
                 const btype = block.object.get("type") orelse continue;
-                if (btype == .string and std.mem.eql(u8, btype.string, "tool_use")) {
+                if (btype != .string) continue;
+                if (std.mem.eql(u8, btype.string, "text")) {
+                    try blocks.open(.text);
+                } else if (std.mem.eql(u8, btype.string, "thinking")) {
+                    try blocks.open(.thinking);
+                } else if (std.mem.eql(u8, btype.string, "redacted_thinking")) {
+                    try blocks.open(.redacted_thinking);
+                    if (block.object.get("data")) |payload| {
+                        if (payload == .string) try blocks.appendSignature(.redacted_thinking, payload.string);
+                    }
+                } else if (std.mem.eql(u8, btype.string, "tool_use")) {
                     var id: []const u8 = "";
                     var name: []const u8 = "";
                     if (block.object.get("id")) |v| {
@@ -683,6 +898,7 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
                         if (value == .object and value.object.count() > 0) input = try std.json.Stringify.valueAlloc(a, value, .{});
                     }
                     try calls.append(a, .{ .id = try a.dupe(u8, id), .name = try a.dupe(u8, name), .input = input });
+                    try blocks.open(.tool_use);
                     sctx.send(.{ .type = .tool_call_streaming_start, .tool_call_id = id });
                 }
             }
@@ -695,6 +911,7 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
                 if (delta.object.get("text")) |t| {
                     if (t == .string and t.string.len > 0) {
                         try text.appendSlice(a, t.string);
+                        try blocks.appendText(.text, t.string);
                         sctx.send(.{ .type = .text, .text = t.string });
                     }
                 }
@@ -702,16 +919,13 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
                 if (delta.object.get("thinking")) |t| {
                     if (t == .string and t.string.len > 0) {
                         try reasoning.appendSlice(a, t.string);
+                        try blocks.appendText(.thinking, t.string);
                         sctx.send(.{ .type = .reasoning, .text = t.string });
                     }
                 }
             } else if (std.mem.eql(u8, dtype.string, "signature_delta")) {
                 if (delta.object.get("signature")) |signature| {
-                    if (signature == .string) {
-                        const old = reasoning_signature;
-                        reasoning_signature = try std.mem.concat(a, u8, &.{ old, signature.string });
-                        a.free(old);
-                    }
+                    if (signature == .string) try blocks.appendSignature(.thinking, signature.string);
                 }
             } else if (std.mem.eql(u8, dtype.string, "input_json_delta")) {
                 if (delta.object.get("partial_json")) |t| {
@@ -728,12 +942,17 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
             const delta = event.object.get("delta") orelse continue;
             if (delta == .object) {
                 if (delta.object.get("stop_reason")) |sr| {
-                    if (sr == .string) result.finish_reason = mapFinish(sr.string);
+                    if (sr == .string) {
+                        result.finish_reason = try mapFinish(sr.string);
+                        result.finished = true;
+                    }
                 }
             }
             if (event.object.get("usage")) |u| {
                 if (u == .object) result.usage = parseUsage(event);
             }
+        } else if (std.mem.eql(u8, etype.string, "message_stop")) {
+            result.finished = true;
         } else if (std.mem.eql(u8, etype.string, "message_start")) {
             const message = event.object.get("message") orelse continue;
             if (message == .object) {
@@ -752,11 +971,10 @@ fn parseStream(a: std.mem.Allocator, sse_text: []const u8, sctx: *model.StreamCo
 
     result.text = try text.toOwnedSlice(a);
     result.reasoning = try reasoning.toOwnedSlice(a);
-    result.reasoning_signature = reasoning_signature;
-    reasoning_signature = "";
     for (calls.items) |tc| {
         sctx.send(.{ .type = .tool_call, .tool_call_id = tc.id, .tool_name = tc.name, .tool_input = tc.input });
     }
     result.tool_calls = try calls.toOwnedSlice(a);
+    result.ordered_content = try blocks.toParts(a, result.tool_calls, result.finish_reason);
     return result;
 }

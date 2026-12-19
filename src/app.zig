@@ -1158,10 +1158,9 @@ pub const App = struct {
             };
             if (wrote_text) break;
         }
-        if (wrote_text) return;
         if (agent.last_error) |err|
-            try content.print(self.gpa, "Agent failed: {s}\n", .{@errorName(err)})
-        else
+            try content.print(self.gpa, "{s}Agent failed: {s}\n", .{ if (wrote_text) "\n\n" else "", @errorName(err) })
+        else if (!wrote_text)
             try content.appendSlice(self.gpa, "Agent produced no text output.\n");
     }
 
