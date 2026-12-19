@@ -176,6 +176,7 @@ pub const SaveState = struct {
     /// their packed id.
     tool_status: []const WireToolStatus = &.{},
     agents: []const WireAgent = &.{},
+    mcp_enabled: []const []const u8 = &.{},
 };
 
 pub const TokenState = struct {
@@ -296,6 +297,7 @@ pub fn applySaveState(a: *app.App, save: *const SaveState) !void {
     try restoreTimelineOutputs(a, save);
     a.main_agent_id = if (save.main_agent) |id| .unpack(id) else null;
     if (a.main_agent_id) |id| a.registry.pin(id);
+    try a.restoreEnabledMcps(save.mcp_enabled);
     for (save.archived_agents) |entry| a.registry.addHistoricalUsage(entry.tokens.model, entry.tokens.usage);
     a.sdk_usage = if (a.mainAgent()) |agent| agent.usage else .{};
     a.dirty = true;

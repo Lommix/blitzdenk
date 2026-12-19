@@ -262,6 +262,7 @@ pub const McpState = struct {
     reload_pending: bool = false,
     auth: ?r.oauth.Task = null,
     auth_url_shown: bool = false,
+    enabled: std.ArrayList([]const u8) = .empty,
 };
 
 pub const ImageViewState = struct {
@@ -904,6 +905,7 @@ pub const App = struct {
         self.dirty = true;
         _ = self.arena_session.reset(.free_all);
         self.timeline = .empty;
+        self.mcp.enabled = .empty;
         self.view.folds.reset(self.gpa);
         self.view.invalidateRenderCache();
         self.context_factory.resetLoadedTools() catch {};
@@ -1388,6 +1390,7 @@ pub const App = struct {
 
     pub fn loadableMcpServers(self: *App, alloc: std.mem.Allocator) ![]r.mcp.ServerConfig {
         var started: std.ArrayList([]const u8) = .empty;
+        try started.appendSlice(alloc, self.mcp.enabled.items);
         for (&self.registry.slots) |*slot| {
             const state = slot.state.load(.acquire);
             if (state == .free or state == .reserved) continue;
@@ -1408,13 +1411,93 @@ pub const App = struct {
         return agent.startMcp(server);
     }
 
-    fn connectMcpForMainAgent(self: *App, name: []const u8) void {
-        if (self.main_agent_id) |main_id| {
-            _ = self.markMcpStarted(main_id, name) catch |err| {
-                self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: start failed: {s}", .{ name, @errorName(err) }) catch {};
-            };
+    pub fn enableMcp(self: *App, name: []const u8) void {
+        self.rememberEnabledMcp(name) catch |err| return self.notifyMcpError(name, err);
+        self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: enabled", .{name}) catch {};
+        if (!self.isMcpLoaded(name)) {
+            self.reloadMcpTools() catch |err| self.notifyMcpError(name, err);
+            return;
         }
-        self.reloadMcpTools() catch {};
+        self.lua_vm.vm_mu.lockUncancelable(self.io);
+        defer self.lua_vm.vm_mu.unlock(self.io);
+        self.refreshLiveAgentTools() catch |err| self.notifyMcpError(name, err);
+    }
+
+    pub fn disableMcp(self: *App, name: []const u8) void {
+        self.forgetEnabledMcp(name) catch |err| return self.notifyMcpError(name, err);
+        self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: disabled", .{name}) catch {};
+        self.reloadMcpTools() catch |err| self.notifyMcpError(name, err);
+    }
+
+    pub fn isMcpStartedForMain(self: *const App, name: []const u8) bool {
+        if (r.util.indexOfName(self.mcp.enabled.items, name) != null) return true;
+        const agent = self.mainAgent() orelse return false;
+        return r.util.indexOfName(agent.started_mcps.items, name) != null;
+    }
+
+    pub fn isMcpBoundToMain(self: *const App, bound_types: r.ContextFactory.AgentType.Set) bool {
+        return bound_types.contains(if (self.mainAgent()) |agent| agent.identity.agent_type else .general);
+    }
+
+    pub fn startEnabledMcps(self: *App, agent: *r.agent.Agent) !void {
+        for (self.mcp.enabled.items) |name| _ = try agent.startMcp(name);
+    }
+
+    pub fn restoreEnabledMcps(self: *App, names: []const []const u8) !void {
+        if (names.len == 0) return;
+        const alloc = self.sessionAlloc();
+        for (names) |name| try self.mcp.enabled.append(alloc, try alloc.dupe(u8, name));
+        if (self.mainAgent()) |agent| try self.startEnabledMcps(agent);
+        try self.reloadMcpTools();
+    }
+
+    pub fn journalEnabledMcps(self: *App) !void {
+        if (self.main_agent_id == null) return;
+        const store = self.session_store orelse return;
+        try store.enqueue(.{ .kind = .mcp_enabled, .names = self.mcp.enabled.items });
+    }
+
+    fn rememberEnabledMcp(self: *App, name: []const u8) !void {
+        self.lua_vm.vm_mu.lockUncancelable(self.io);
+        defer self.lua_vm.vm_mu.unlock(self.io);
+        const server = self.lua_vm.mcpConfig(name) orelse return error.UnknownServer;
+        if (self.isMcpBoundToMain(server.agent_types)) return;
+        if (self.mainAgent()) |agent| _ = try agent.startMcp(name);
+        if (r.util.indexOfName(self.mcp.enabled.items, name) != null) return;
+        const alloc = self.sessionAlloc();
+        try self.mcp.enabled.append(alloc, try alloc.dupe(u8, name));
+        try self.journalEnabledMcps();
+    }
+
+    fn forgetEnabledMcp(self: *App, name: []const u8) !void {
+        self.lua_vm.vm_mu.lockUncancelable(self.io);
+        defer self.lua_vm.vm_mu.unlock(self.io);
+        if (!self.isMcpStartedForMain(name)) {
+            const server = self.lua_vm.mcpConfig(name) orelse return error.UnknownServer;
+            return if (self.isMcpBoundToMain(server.agent_types)) error.BoundByConfig else error.NotEnabled;
+        }
+        if (self.mainAgent()) |agent| agent.stopMcp(name);
+        const index = r.util.indexOfName(self.mcp.enabled.items, name) orelse return;
+        _ = self.mcp.enabled.orderedRemove(index);
+        try self.journalEnabledMcps();
+    }
+
+    fn isMcpLoaded(self: *const App, name: []const u8) bool {
+        if (self.mcp.load != null) return false;
+        for (self.mcp.manager.serverStatuses()) |*status| {
+            if (status.state == .loaded and std.mem.eql(u8, status.name(), name)) return true;
+        }
+        return false;
+    }
+
+    fn notifyMcpError(self: *App, name: []const u8, err: anyerror) void {
+        const reason = switch (err) {
+            error.UnknownServer => "unknown server",
+            error.BoundByConfig => "bound by set_agent_mcp in the config, cannot disable",
+            error.NotEnabled => "not enabled",
+            else => @errorName(err),
+        };
+        self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: {s}", .{ name, reason }) catch {};
     }
 
     pub fn loadMcpTools(self: *App, servers: []const r.mcp.ServerConfig) void {
@@ -1429,7 +1512,7 @@ pub const App = struct {
     }
 
     pub fn waitForMcpTools(self: *App) !void {
-        try self.finishMcpLoad(true);
+        while (self.mcp.load != null) try self.finishMcpLoad(true);
     }
 
     pub fn startMcpConnect(self: *App, name: []const u8) void {
@@ -1442,8 +1525,7 @@ pub const App = struct {
         const store_dir = self.mcp.manager.token_dir;
         if (!r.mcp.wantsOAuth(cfg) or store_dir == null) {
             self.lua_vm.vm_mu.unlock(self.io);
-            self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: enabled", .{name}) catch {};
-            self.connectMcpForMainAgent(name);
+            self.enableMcp(name);
             return;
         }
         self.cancelMcpAuth();
@@ -1485,7 +1567,8 @@ pub const App = struct {
         switch (task.outcome) {
             .authorized, .no_auth_needed => {
                 self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: authorized", .{task.name()}) catch {};
-                self.connectMcpForMainAgent(task.name());
+                self.rememberEnabledMcp(task.name()) catch |err| self.notifyMcpError(task.name(), err);
+                self.reloadMcpTools() catch |err| self.notifyMcpError(task.name(), err);
             },
             .failed => self.notifications.append(self.gpa, self.nowMillis(), "MCP {s}: auth failed: {s}", .{ task.name(), task.err_kind.text() }) catch {},
         }
@@ -2756,6 +2839,10 @@ test "command completion spans spaces in multi word commands" {
     app.input.cursor = app.input.len;
     app.syncCompletion();
     app.handleCompletion(.next);
+    try testing.expectEqualStrings("/mcp enable", app.input.slice());
+    app.handleCompletion(.next);
+    try testing.expectEqualStrings("/mcp disable", app.input.slice());
+    app.handleCompletion(.next);
     try testing.expectEqualStrings("/mcp connect", app.input.slice());
     app.handleCompletion(.next);
     try testing.expectEqualStrings("/mcp cancel", app.input.slice());
@@ -2774,7 +2861,7 @@ test "command completion spans spaces in multi word commands" {
     app.input.set("/mcp ");
     app.input.cursor = app.input.len;
     const mcp_rows = r.view.completion.commandCompletions(&app, frame.allocator(), app.input.slice(), app.input.cursor);
-    try testing.expectEqual(@as(usize, 2), mcp_rows.len);
+    try testing.expectEqual(@as(usize, 4), mcp_rows.len);
 
     app.input.set("/mcp connect ");
     app.input.cursor = app.input.len;

@@ -1536,6 +1536,14 @@ fn handleAppCommand(app: *App, gpa: std.mem.Allocator, cmd: AppCommand) void {
             app.startMcpConnect(name);
             app.input.clear();
         },
+        .mcp_enable => |name| {
+            app.enableMcp(name);
+            app.input.clear();
+        },
+        .mcp_disable => |name| {
+            app.disableMcp(name);
+            app.input.clear();
+        },
         .mcp_cancel => {
             const active = app.mcp.auth != null;
             app.cancelMcpAuth();
@@ -1543,7 +1551,7 @@ fn handleAppCommand(app: *App, gpa: std.mem.Allocator, cmd: AppCommand) void {
             app.input.clear();
         },
         .mcp_usage => {
-            app.notifications.append(gpa, app.nowMillis(), "usage: /mcp connect <name> | /mcp cancel", .{}) catch {};
+            app.notifications.append(gpa, app.nowMillis(), "usage: /mcp enable|disable|connect <name> | /mcp cancel", .{}) catch {};
             app.input.clear();
         },
     }
@@ -1965,6 +1973,8 @@ fn resolvePermissionsHeadless(app: *App, io: std.Io) void {
 }
 
 pub const AppCommand = union(enum) {
+    mcp_enable: []const u8,
+    mcp_disable: []const u8,
     mcp_connect: []const u8,
     mcp_cancel,
     mcp_usage,
@@ -1980,8 +1990,10 @@ pub const AppCommand = union(enum) {
             const sub = args.next() orelse return .mcp_usage;
             const arg = args.next();
             if (args.next() != null) return .mcp_usage;
-            if (std.mem.eql(u8, sub, "connect")) return if (arg) |name| .{ .mcp_connect = name } else .mcp_usage;
-            if (std.mem.eql(u8, sub, "cancel") and arg == null) return .mcp_cancel;
+            const name = arg orelse return if (std.mem.eql(u8, sub, "cancel")) .mcp_cancel else .mcp_usage;
+            if (std.mem.eql(u8, sub, "enable")) return .{ .mcp_enable = name };
+            if (std.mem.eql(u8, sub, "disable")) return .{ .mcp_disable = name };
+            if (std.mem.eql(u8, sub, "connect")) return .{ .mcp_connect = name };
             return .mcp_usage;
         }
         return null;

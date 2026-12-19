@@ -445,7 +445,10 @@ Set exactly one of `url` or `command`.
 A server loads only when used. `blitz.set_agent_mcp(agent_type, mcp)` gives
 every agent of that type its tools; call it once per server. An agent with the
 `start_mcp` tool can start any registered server, and only that agent gets its
-tools.
+tools. The user runs `/mcp enable <name>` or `/mcp disable <name>` to switch a
+registered server for the main agent. The choice lasts for the session, also
+when it is continued, and works before the first prompt. `disable` does not
+undo `set_agent_mcp`.
 
 **OAuth** (`url` servers, no static key): the browser opens only when the
 user runs `/mcp connect <name>`. It authorizes if needed, starts the server

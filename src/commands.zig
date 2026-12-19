@@ -211,7 +211,10 @@ pub const Command = union(enum) {
                 app.view.followLatest();
 
                 if (!agent.isBusy()) {
-                    if (app.main_agent_id == arg.agent_id) app.sdk_run_rendered_steps = 0;
+                    if (app.main_agent_id == arg.agent_id) {
+                        try app.waitForMcpTools();
+                        app.sdk_run_rendered_steps = 0;
+                    }
                     try app.startRun(arg.agent_id, false);
                 }
             },
@@ -296,22 +299,25 @@ pub const Command = union(enum) {
                 }, .context_limit = app.default_context_limit });
                 constructed = true;
                 agent.background = arg.background;
+                const becomes_main = arg.parent_id == null and !arg.background;
+                if (becomes_main) try app.startEnabledMcps(agent);
                 try app.configureAgent(arg.agent_id, agent);
 
                 _ = app.event_bus.emit(app, .{
                     .agent_created = .{ .id = arg.agent_id, .name = app.context_factory.agentName(arg.agent_type), .depth = agent.identity.depth },
                 });
 
-                if (arg.parent_id == null and !arg.background) {
+                if (becomes_main) {
                     if (app.main_agent_id) |ag_id| app.detachMainAgent(ag_id);
                     try app.selectMainAgent(arg.agent_id);
+                    if (app.mcp.enabled.items.len > 0) try app.journalEnabledMcps();
                     app.registry.pin(arg.agent_id);
                 }
 
                 try appendClonedEntry(app, arg.timeline_entry);
 
                 try agent.queueMessages(&.{.{ .role = .user, .content = arg.prompt }});
-                if (arg.parent_id == null and !arg.background) app.sdk_run_rendered_steps = 0;
+                if (becomes_main) app.sdk_run_rendered_steps = 0;
                 try app.startRun(arg.agent_id, true);
                 app.running = true;
             },

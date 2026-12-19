@@ -242,12 +242,15 @@ pub const Agent = struct {
     }
 
     pub fn startMcp(self: *Agent, name: []const u8) !bool {
-        for (self.started_mcps.items) |started| {
-            if (std.mem.eql(u8, started, name)) return false;
-        }
+        if (util.indexOfName(self.started_mcps.items, name) != null) return false;
         const alloc = self.state_arena.allocator();
         try self.started_mcps.append(alloc, try alloc.dupe(u8, name));
         return true;
+    }
+
+    pub fn stopMcp(self: *Agent, name: []const u8) void {
+        const index = util.indexOfName(self.started_mcps.items, name) orelse return;
+        _ = self.started_mcps.orderedRemove(index);
     }
 
     pub fn markToolsDirty(self: *Agent) void {

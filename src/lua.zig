@@ -3950,17 +3950,10 @@ pub const LuaVm = struct {
     pub fn getLoadableMcpServers(self: *LuaVm, alloc: Allocator, started: []const []const u8) ![]@import("mcp.zig").ServerConfig {
         var out: std.ArrayList(@import("mcp.zig").ServerConfig) = .empty;
         for (self.mcp_entries.items) |*entry| {
-            if (entry.agent_types.count() == 0 and !containsName(started, entry.name)) continue;
+            if (entry.agent_types.count() == 0 and r.util.indexOfName(started, entry.name) == null) continue;
             try out.append(alloc, mcpToConfig(entry));
         }
         return out.items;
-    }
-
-    fn containsName(names: []const []const u8, name: []const u8) bool {
-        for (names) |candidate| {
-            if (std.mem.eql(u8, candidate, name)) return true;
-        }
-        return false;
     }
 
     fn mcpToConfig(entry: *LuaMcpServerEntry) @import("mcp.zig").ServerConfig {

@@ -12,6 +12,8 @@ pub const CommandCompletion = struct {
 };
 
 const builtin_command_completions: []const CommandCompletion = &.{
+    .{ .text = "/mcp enable", .description = "enable an MCP server for this session" },
+    .{ .text = "/mcp disable", .description = "disable an MCP server for this session" },
     .{ .text = "/mcp connect", .description = "authorize and enable an MCP server" },
     .{ .text = "/mcp cancel", .description = "cancel MCP authorization" },
 };
@@ -88,15 +90,28 @@ fn appendSkillCommandCompletions(app: *App, alloc: std.mem.Allocator, prefix: []
     }
 }
 
+const McpAction = enum { enable, disable, connect };
+
+fn isMcpActionAvailable(app: *const App, action: McpAction, entry: *const r.lua.LuaMcpServerEntry) bool {
+    return switch (action) {
+        .connect => true,
+        .enable => !app.isMcpBoundToMain(entry.agent_types) and !app.isMcpStartedForMain(entry.name),
+        .disable => app.isMcpStartedForMain(entry.name),
+    };
+}
+
 fn appendMcpServerCompletions(app: *App, alloc: std.mem.Allocator, prefix: []const u8, out: []?CommandCompletion, count: *usize) void {
-    if (!std.ascii.startsWithIgnoreCase(prefix, "/mcp connect ")) return;
+    const action: McpAction = inline for (comptime std.enums.values(McpAction)) |candidate| {
+        if (std.ascii.startsWithIgnoreCase(prefix, "/mcp " ++ @tagName(candidate) ++ " ")) break candidate;
+    } else return;
     if (count.* >= out.len) return;
     if (!app.lua_vm.vm_mu.tryLock()) return;
     defer app.lua_vm.vm_mu.unlock(app.io);
 
     for (app.lua_vm.mcp_entries.items) |entry| {
         if (count.* >= out.len) return;
-        const formatted = std.fmt.allocPrint(alloc, "/mcp connect {s}", .{entry.name}) catch return;
+        if (!isMcpActionAvailable(app, action, &entry)) continue;
+        const formatted = std.fmt.allocPrint(alloc, "/mcp {t} {s}", .{ action, entry.name }) catch return;
         if (!completionMatches(formatted, prefix)) continue;
         if (containsCommandCompletion(out[0..count.*], formatted)) continue;
 

@@ -7,6 +7,13 @@ const std = @import("std");
 /// Low-value scratch; wiped automatically when the system reboots.
 pub const TMP_DIR = "/tmp/blitzdenk";
 
+pub fn indexOfName(names: []const []const u8, name: []const u8) ?usize {
+    for (names, 0..) |candidate, index| {
+        if (std.mem.eql(u8, candidate, name)) return index;
+    }
+    return null;
+}
+
 pub fn cacheDir(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
     const xdg = env.get("XDG_CACHE_HOME") orelse "";
     const root = if (xdg.len > 0) xdg else blk: {

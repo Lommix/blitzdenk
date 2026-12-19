@@ -15,7 +15,7 @@ pub const ID_LEN = "20250827-184000-".len + ID_RANDOM_LEN;
 pub const PROMPT_CLIP: usize = 80;
 pub const Header = struct { kind: []const u8, v: u32, id: []const u8, created_ms: i64 = 0, cwd: []const u8 = "" };
 pub const Entry = struct { id: []const u8, modified_ms: i64 };
-pub const Kind = enum { agent, main_agent, message, compaction, reset, timeline_append, timeline_truncate, tool_status, agent_update, agent_remove, usage };
+pub const Kind = enum { agent, main_agent, message, compaction, reset, timeline_append, timeline_truncate, tool_status, agent_update, agent_remove, usage, mcp_enabled };
 pub const Record = struct {
     kind: Kind,
     agentID: ?u32 = null,
@@ -37,6 +37,7 @@ pub const Record = struct {
     ansi: []const u8 = "",
     state: session.ToolState = .pending,
     children: []const u32 = &.{},
+    names: ?[]const []const u8 = null,
 
     pub fn jsonStringify(self: Record, j: anytype) !void {
         switch (self.kind) {
@@ -49,6 +50,7 @@ pub const Record = struct {
             .timeline_append => try j.write(.{ .kind = self.kind, .entry = self.entry }),
             .timeline_truncate => try j.write(.{ .kind = self.kind, .length = self.length }),
             .tool_status => try j.write(.{ .kind = self.kind, .agentID = self.agentID, .call_id = self.call_id, .ansi = self.ansi, .state = self.state, .children = self.children }),
+            .mcp_enabled => try j.write(.{ .kind = self.kind, .names = self.names }),
         }
     }
 };
@@ -565,6 +567,7 @@ const Replay = struct {
     alloc: std.mem.Allocator,
     agents: std.AutoArrayHashMapUnmanaged(u32, ReplayAgent) = .empty,
     main: ?u32 = null,
+    mcp_enabled: []const []const u8 = &.{},
     timeline: std.ArrayList(app.TimelineEntry) = .empty,
     statuses: std.ArrayList(session.WireToolStatus) = .empty,
     status_indices: std.StringHashMapUnmanaged(usize) = .empty,
@@ -632,6 +635,7 @@ const Replay = struct {
                 if (record.agentID) |id| _ = try self.agent(id, true);
                 self.main = record.agentID;
             },
+            .mcp_enabled => self.mcp_enabled = record.names orelse return error.MissingMcpNames,
             .agent_remove => {
                 const value = try self.agent(record.agentID, true);
                 value.removed = true;
@@ -821,6 +825,7 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, base: std.Io.Dir, name: []cons
         .clean = if (main_metadata) |main| main.clean else false,
         .agents = retained.items,
         .tool_status = replay.statuses.items,
+        .mcp_enabled = replay.mcp_enabled,
     } };
 }
 
